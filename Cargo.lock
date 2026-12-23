@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "notifier"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2949,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "notifier-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "notifier-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ksni",
@@ -2975,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "notifier-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "fontique",
