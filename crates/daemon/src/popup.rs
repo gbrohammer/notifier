@@ -32,19 +32,26 @@ pub struct Popup {
     brief: bool,
     /// Offer to open the tools page.
     setup: bool,
+    /// Offer to answer in the window.
+    answer: bool,
 }
 
 impl Popup {
     pub fn info(title: &str, body: &str) -> Popup {
-        Popup { task: None, title: title.into(), body: body.into(), brief: true, setup: false }
+        Popup { task: None, title: title.into(), body: body.into(), brief: true, setup: false, answer: false }
     }
 
     pub fn task(id: i64, title: &str, body: &str, url: &str) -> Popup {
-        Popup { task: Some((id, url.into())), title: title.into(), body: body.into(), brief: false, setup: false }
+        Popup { task: Some((id, url.into())), title: title.into(), body: body.into(), brief: false, setup: false, answer: false }
     }
 
     pub fn setup(title: &str, body: &str) -> Popup {
         Popup { brief: false, setup: true, ..Popup::info(title, body) }
+    }
+
+    /// A question from Claude. A click opens the task in the window, where it can be answered.
+    pub fn question(id: i64, question: &str, heading: &str) -> Popup {
+        Popup { answer: true, ..Popup::task(id, question, heading, "") }
     }
 
     /// Disappears by itself after a few seconds.
@@ -63,6 +70,12 @@ impl Popup {
             if !self.brief {
                 // Stays on screen until dealt with, so that it cannot be missed.
                 n.timeout(Timeout::Never);
+            }
+            if self.answer {
+                if DEFAULT_ACTION {
+                    n.action("default", "Answer");
+                }
+                n.action("answer", "Answer");
             }
             if !url.is_empty() {
                 if DEFAULT_ACTION {
@@ -85,13 +98,14 @@ impl Popup {
             Err(e) => return eprintln!("could not show a popup: {e}"),
         };
                 if self.setup || self.task.is_some() {
-            let setup = self.setup;
+            let (setup, answer) = (self.setup, self.answer);
             let (id, url) = self.task.unwrap_or_default();
             // Waits for a click; ends when the popup closes.
             let wait = move || {
                 handle.wait_for_action(|action| {
                     let done = match action {
                         "default" | "setup" if setup => open_setup(),
+                        "default" | "answer" if answer => open_task(id),
                         _ => act(action, id, &url),
                     };
                     if let Err(e) = done {
@@ -109,6 +123,11 @@ impl Popup {
 /// Show the tools page. If the window is open already, its top line leads there.
 fn open_setup() -> anyhow::Result<()> {
     crate::window::start(&["--setup"])?.wait()?;
+    Ok(())
+}
+
+fn open_task(id: i64) -> anyhow::Result<()> {
+    crate::window::start(&["--task", &id.to_string()])?.wait()?;
     Ok(())
 }
 

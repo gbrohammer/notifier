@@ -34,7 +34,7 @@ fn badge(events: &[StoredEvent]) -> String {
     }
 }
 
-pub fn list(store: &Store, all: bool) -> Result<()> {
+pub fn list(store: &Store, config: &Config, all: bool) -> Result<()> {
     let now = now();
     let mut out = String::new();
     let (mut needs, mut hidden) = (0, 0);
@@ -67,7 +67,7 @@ pub fn list(store: &Store, all: bool) -> Result<()> {
     }
     match store.state("github_last_sync")?.and_then(|s| s.parse::<i64>().ok()) {
         None => out += "\nGitHub has not been checked yet. Run: notifier sync\n",
-        Some(at) if now - at > 1800 => {
+        Some(at) if now - at > 1800.max(2 * store.check_every(config)?) => {
             out += &format!("\nGitHub was last checked {} ago. Is the service running? notifier service status\n", when::ago(at, now));
         }
         _ => {}
@@ -106,6 +106,16 @@ pub fn one(store: &Store, id: i64) -> Result<()> {
     out += "\n";
     if view::section(&t, now).is_some() {
         out += &format!("{}\n", view::away_line(&t, &events));
+    }
+
+    if let Some(said) = &t.said {
+        out += &format!("“{said}”\n");
+    }
+    for line in store.talk(id)? {
+        out += &format!("{} {}\n", if line.kind == "question" { "Claude:" } else { "You:   " }, line.text);
+    }
+    if t.looking {
+        out += "Claude is looking into it.\n";
     }
 
     let (needs, updates) = view::rows(&events);

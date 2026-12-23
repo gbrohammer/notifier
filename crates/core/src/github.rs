@@ -88,6 +88,25 @@ pub struct Item {
     pub failing: Vec<(String, String)>,
 }
 
+/// A page found by a search.
+#[derive(Debug, Clone, Default)]
+pub struct Hit {
+    pub node_id: String,
+    pub key: String,
+    pub url: String,
+    pub is_pr: bool,
+    pub title: String,
+    pub state: String,
+    pub author: String,
+    pub mine: bool,
+    /// The day of the last change.
+    pub updated_at: String,
+}
+
+const HIT: &str = "fragment H on Node { __typename
+  ... on Issue { id number title url state updatedAt author { login } repository { nameWithOwner } }
+  ... on PullRequest { id number title url state updatedAt author { login } repository { nameWithOwner } } }";
+
 pub struct GitHub<'a> {
     pub config: &'a Config,
 }
@@ -195,6 +214,60 @@ impl GitHub<'_> {
         Ok(text(&self.graphql("query { viewer { login } }", json!({}))?["viewer"]["login"]))
     }
 
+    /// Run searches at once. Results keep the order of the searches, without repeats.
+    pub fn search(&self, queries: &[String]) -> Result<Vec<Hit>> {
+        let (mut params, mut fields, mut vars) = (String::new(), String::new(), json!({}));
+        for (i, q) in queries.iter().enumerate() {
+            params += &format!("$q{i}: String! ");
+            fields += &format!("r{i}: search(query: $q{i}, type: ISSUE, first: 8) {{ nodes {{ ...H }} }} ");
+            vars[format!("q{i}")] = json!(q);
+        }
+        self.hits(queries.len(), &params, &fields, vars, |v| items(&v["nodes"]).collect())
+    }
+
+    /// Pages by repository and number. Those that do not exist are left out.
+    pub fn named(&self, pages: &[(String, i64)]) -> Result<Vec<Hit>> {
+        let (mut params, mut fields, mut vars) = (String::new(), String::new(), json!({}));
+        for (i, (repo, number)) in pages.iter().enumerate() {
+            let (owner, name) = repo.split_once('/').unwrap_or_default();
+            params += &format!("$o{i}: String! $n{i}: String! ");
+            fields += &format!(
+                "r{i}: repository(owner: $o{i}, name: $n{i}) {{ issueOrPullRequest(number: {number}) {{ ...H }} }} "
+            );
+            vars[format!("o{i}")] = json!(owner);
+            vars[format!("n{i}")] = json!(name);
+        }
+        self.hits(pages.len(), &params, &fields, vars, |v| items_one(&v["issueOrPullRequest"]))
+    }
+
+    fn hits(&self, n: usize, params: &str, fields: &str, vars: Value, nodes: impl Fn(&Value) -> Vec<&Value>) -> Result<Vec<Hit>> {
+        let mut out: Vec<Hit> = vec![];
+        if n == 0 {
+            return Ok(out);
+        }
+        let data = self.graphql(&format!("query({params}) {{ viewer {{ login }} {fields} }} {HIT}"), vars)?;
+        for i in 0..n {
+            for v in nodes(&data[format!("r{i}")]) {
+                let id = text(&v["id"]);
+                if id.is_empty() || out.iter().any(|h| h.node_id == id) {
+                    continue;
+                }
+                out.push(Hit {
+                    node_id: id,
+                    key: format!("{}#{}", text(&v["repository"]["nameWithOwner"]), v["number"]),
+                    url: text(&v["url"]),
+                    is_pr: v["__typename"] == "PullRequest",
+                    title: text(&v["title"]),
+                    state: text(&v["state"]).to_lowercase(),
+                    author: text(&v["author"]["login"]),
+                    mine: v["author"]["login"] == data["viewer"]["login"],
+                    updated_at: text(&v["updatedAt"]).chars().take(10).collect(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Read full details. Items the user can no longer see are left out.
     pub fn details(&self, ids: &[String]) -> Result<Vec<Item>> {
         let mut out = vec![];
@@ -212,6 +285,10 @@ fn text(v: &Value) -> String {
 
 fn items(v: &Value) -> impl Iterator<Item = &Value> + Clone {
     v.as_array().into_iter().flatten().filter(|n| !n.is_null())
+}
+
+fn items_one(v: &Value) -> Vec<&Value> {
+    if v.is_null() { vec![] } else { vec![v] }
 }
 
 fn seconds(v: &Value) -> i64 {

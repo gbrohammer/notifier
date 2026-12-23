@@ -1,6 +1,7 @@
 use crate::derive::excerpt;
 use crate::github::Item;
 use crate::model::*;
+use crate::github::Hit;
 use crate::groups::{Group, Proposal};
 use crate::tools::{Access, Tool, ToolState};
 use crate::when::UNTIL_CHANGE;
@@ -99,6 +100,41 @@ ALTER TABLE tasks ADD COLUMN note_for TEXT;
 UPDATE tasks SET done_at = updated_at WHERE status = 'done';
 ";
 
+const SCHEMA_5: &str = "
+ALTER TABLE tasks ADD COLUMN typed TEXT;
+ALTER TABLE tasks ADD COLUMN said TEXT;
+ALTER TABLE tasks ADD COLUMN looking INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE talk (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
+CREATE INDEX talk_task ON talk(task_id);
+";
+
+/// One line of the conversation about a task: a question, an answer or added context.
+#[derive(Debug, Clone)]
+pub struct Talk {
+    pub id: i64,
+    pub kind: String,
+    pub text: String,
+    pub at: i64,
+}
+
+/// What came out of looking at a typed task.
+#[derive(Debug, Default)]
+pub struct Took {
+    pub heading: String,
+    pub said: String,
+    pub tickets: Vec<String>,
+    pub links: Vec<Hit>,
+    pub question: Option<String>,
+    /// The last line of the conversation that was taken into account.
+    pub seen: i64,
+}
+
 pub struct Store {
     db: Connection,
 }
@@ -119,6 +155,8 @@ fn read_task(r: &Row) -> rusqlite::Result<Task> {
         done_by_user: r.get("done_by_user")?,
         note: r.get("note")?,
         note_for: r.get("note_for")?,
+        said: r.get("said")?,
+        looking: r.get("looking")?,
     })
 }
 
@@ -147,7 +185,7 @@ impl Store {
         db.pragma_update(None, "cache_size", -512)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 4, "the database was made by a newer version of notifier");
+        ensure!(version <= 5, "the database was made by a newer version of notifier");
         if version < 1 {
             tx.execute_batch(SCHEMA_1)?;
         }
@@ -159,7 +197,10 @@ impl Store {
         }
         if version < 4 {
             tx.execute_batch(SCHEMA_4)?;
-            tx.pragma_update(None, "user_version", 4)?;
+        }
+        if version < 5 {
+            tx.execute_batch(SCHEMA_5)?;
+            tx.pragma_update(None, "user_version", 5)?;
         }
         tx.commit()?;
         Ok(Store { db })
@@ -417,7 +458,7 @@ impl Store {
         let title = title.trim();
         ensure!(!title.is_empty(), "a task needs a title");
         self.db.execute(
-            "INSERT INTO tasks (title, due_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+            "INSERT INTO tasks (title, typed, looking, due_at, created_at, updated_at) VALUES (?1, ?1, 1, ?2, ?3, ?3)",
             params![title, due_at, now],
         )?;
         Ok(self.db.last_insert_rowid())
@@ -433,12 +474,26 @@ impl Store {
     /// All tasks, those that need the user first.
     pub fn tasks(&self) -> Result<Vec<Task>> {
         let mut q = self.db.prepare(
-            "SELECT t.*, (SELECT max(CASE kind WHEN 'mention' THEN 3 WHEN 'build_failed' THEN 2 ELSE 1 END)
+            "SELECT t.*, (SELECT max(CASE kind WHEN 'question' THEN 3 WHEN 'mention' THEN 3 WHEN 'build_failed' THEN 2 ELSE 1 END)
                           FROM events e WHERE e.task_id = t.id AND resolved = 0
-                          AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested')) AS rank
-             FROM tasks t ORDER BY coalesce(rank, 0) DESC, due_at IS NULL, due_at, updated_at DESC, id",
+                          AND kind IN ('question', 'mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested')) AS rank
+             FROM tasks t ORDER BY coalesce(rank, 0) DESC, due_at IS NULL, due_at, created_at DESC, id",
         )?;
         Ok(q.query_map([], read_task)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Tasks with news that was not looked at, leaving out done and snoozed ones.
+    pub fn count_unseen(&self, now: i64) -> Result<usize> {
+        let sql = "SELECT count(*) FROM tasks t WHERE status <> 'done' AND coalesce(snoozed_until, 0) <= ?1
+                   AND EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND read = 0 AND resolved = 0)";
+        let n: i64 = self.db.query_row(sql, [now], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// Seconds between checks: the choice in the window, or else the settings file.
+    pub fn check_every(&self, config: &crate::config::Config) -> Result<i64> {
+        let chosen = self.state("check_minutes")?.and_then(|m| m.parse::<u64>().ok());
+        Ok(chosen.unwrap_or(config.check_minutes).max(crate::config::MIN_CHECK_MINUTES) as i64 * 60)
     }
 
     /// Open tasks with something that needs the user, leaving out snoozed ones.
@@ -492,12 +547,139 @@ impl Store {
             tx.execute("UPDATE events SET read = 1 WHERE task_id = ?1", [id])?;
             // Mentions and requested changes are dealt with. States clear when GitHub says so.
             tx.execute(
-                "UPDATE events SET resolved = 1 WHERE task_id = ?1 AND kind IN ('mention', 'changes_requested')",
+                "UPDATE events SET resolved = 1 WHERE task_id = ?1 AND kind IN ('question', 'mention', 'changes_requested')",
                 [id],
             )?;
         }
         tx.commit()?;
         self.task(id)
+    }
+
+    // --- tasks that the user typed
+
+    /// The oldest task to look at, with what was typed. Not from more than a day ago, for
+    /// example when Claude was switched off.
+    pub fn next_intake(&self, now: i64) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id, coalesce(typed, title) FROM tasks
+                 WHERE looking = 1 AND status <> 'done' AND updated_at > ?1 ORDER BY updated_at LIMIT 1",
+                [now - 86400],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn stop_looking(&self, id: i64) -> Result<()> {
+        self.db.execute("UPDATE tasks SET looking = 0 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn talk(&self, task: i64) -> Result<Vec<Talk>> {
+        let mut q = self.db.prepare("SELECT id, kind, text, at FROM talk WHERE task_id = ?1 ORDER BY id")?;
+        let row = |r: &Row| Ok(Talk { id: r.get(0)?, kind: r.get(1)?, text: r.get(2)?, at: r.get(3)? });
+        Ok(q.query_map([task], row)?.collect::<Result<_, _>>()?)
+    }
+
+    /// The question that is still open.
+    pub fn question(&self, task: i64) -> Result<Option<String>> {
+        let sql = "SELECT text FROM events WHERE task_id = ?1 AND kind = 'question' AND resolved = 0 ORDER BY id DESC LIMIT 1";
+        Ok(self.db.query_row(sql, [task], |r| r.get(0)).optional()?)
+    }
+
+    /// Answer the open question, or add context when there is none. Claude looks again.
+    pub fn tell(&mut self, id: i64, text: &str, now: i64) -> Result<()> {
+        let text = text.trim();
+        ensure!(!text.is_empty(), "write something first");
+        self.task(id)?;
+        let kind = if self.question(id)?.is_some() { "answer" } else { "context" };
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO talk (task_id, kind, text, at) VALUES (?1, ?2, ?3, ?4)", params![id, kind, text, now])?;
+        tx.execute("UPDATE events SET resolved = 1, read = 1 WHERE task_id = ?1 AND kind = 'question'", [id])?;
+        tx.execute("UPDATE tasks SET looking = 1, updated_at = ?2 WHERE id = ?1", [id, now])?;
+        Ok(tx.commit()?)
+    }
+
+    /// Close the question without an answer.
+    pub fn skip_question(&self, id: i64) -> Result<()> {
+        self.db.execute("UPDATE events SET resolved = 1, read = 1 WHERE task_id = ?1 AND kind = 'question'", [id])?;
+        self.stop_looking(id)
+    }
+
+    /// Save what was found. False if the user added something meanwhile, so that it has to be
+    /// looked at again.
+    pub fn finish_intake(&mut self, id: i64, took: &Took, now: i64) -> Result<bool> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let last: i64 = tx.query_row("SELECT coalesce(max(id), 0) FROM talk WHERE task_id = ?1", [id], |r| r.get(0))?;
+        let open: bool = tx
+            .query_row("SELECT status <> 'done' FROM tasks WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false);
+        if last != took.seen || !open {
+            return Ok(false);
+        }
+        // The heading is set once, and never for a task that came from GitHub.
+        tx.execute("UPDATE tasks SET title = ?2 WHERE id = ?1 AND typed IS NOT NULL AND said IS NULL", params![id, took.heading])?;
+        tx.execute("UPDATE tasks SET said = ?2 WHERE id = ?1 AND typed IS NOT NULL AND said IS NULL", params![id, took.said])?;
+        tx.execute("UPDATE tasks SET looking = 0 WHERE id = ?1", [id])?;
+        for key in &took.tickets {
+            add_link(&tx, id, "ticket", key, "")?;
+        }
+        for h in &took.links {
+            let kind = if h.is_pr { "pr" } else { "issue" };
+            let elsewhere: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM links WHERE kind = ?1 AND ref = ?2 AND task_id <> ?3)",
+                params![kind, h.key, id],
+                |r| r.get(0),
+            )?;
+            // Updates of a page go to one task. If it has one already, only point to the page.
+            add_link(&tx, id, if elsewhere { "see" } else { kind }, &h.key, &h.url)?;
+            if !elsewhere {
+                // An empty version makes the next sync read it.
+                tx.execute(
+                    "INSERT INTO items (node_id, updated_at, task_id, seen_at) VALUES (?1, '', ?2, ?3)
+                     ON CONFLICT (node_id) DO UPDATE SET task_id = ?2, updated_at = ''",
+                    params![h.node_id, id, now],
+                )?;
+            }
+        }
+        if let Some(q) = &took.question {
+            tx.execute("INSERT INTO talk (task_id, kind, text, at) VALUES (?1, 'question', ?2, ?3)", params![id, q, now])?;
+            let key = format!("question:{}", tx.last_insert_rowid());
+            tx.execute(
+                "INSERT INTO events (key, task_id, item, kind, text, url, at, seen_at) VALUES (?1, ?2, '', 'question', ?3, '', ?4, ?4)",
+                params![key, id, q, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Repositories of the pages that tasks link to, the most used first.
+    pub fn own_repos(&self) -> Result<Vec<String>> {
+        let mut q = self.db.prepare(
+            "SELECT substr(ref, 1, instr(ref, '#') - 1) AS repo FROM links WHERE kind IN ('pr', 'issue') AND instr(ref, '#') > 1
+             GROUP BY repo ORDER BY count(*) DESC, repo",
+        )?;
+        Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Tell the window what the background program is doing. Empty when it is idle.
+    pub fn set_activity(&self, what: &str, now: i64) -> Result<()> {
+        self.set_state("activity", &if what.is_empty() { String::new() } else { format!("{now} {what}") })
+    }
+
+    /// What is going on now. Old entries are from a program that was stopped halfway.
+    pub fn activity(&self, now: i64) -> Result<Option<String>> {
+        let entry = self.state("activity")?.unwrap_or_default();
+        let Some((at, what)) = entry.split_once(' ') else { return Ok(None) };
+        Ok(at.parse().is_ok_and(|at: i64| now - at < 180).then(|| what.to_string()))
+    }
+
+    /// Changes whenever another program writes to the database.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 
     // --- notes
@@ -612,7 +794,7 @@ impl Store {
             &format!(
                 "snoozed_until IS NULL AND coalesce(reminded_at, 0) <= {limit} AND ?1 AND id IN (
                    SELECT task_id FROM events WHERE read = 0 AND resolved = 0 AND seen_at <= {limit}
-                   AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested'))"
+                   AND kind IN ('question', 'mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested'))"
             ),
             "reminded_at = ?1",
             now,
@@ -897,6 +1079,67 @@ mod tests {
         assert!(wanted(&s, NOW).unwrap().is_empty());
         s.apply(&Item { updated_at: "2".into(), ..item(1) }, true, &[], &[], false, NOW).unwrap();
         assert_eq!(wanted(&s, NOW).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn typed_tasks_are_looked_at() {
+        let mut s = Store::in_memory().unwrap();
+        s.apply(&item(1), true, &[], &[], false, NOW).unwrap();
+        assert!(s.next_intake(NOW).unwrap().is_none());
+        let id = s.add_task("chek the PR", None, NOW).unwrap();
+        assert_eq!(s.next_intake(NOW).unwrap().unwrap(), (id, "chek the PR".into()));
+        assert!(s.next_intake(NOW + 2 * 86400).unwrap().is_none());
+        let hit = |n: i64| Hit { node_id: format!("N{n}"), key: format!("o/r#{n}"), url: "https://x".into(), is_pr: true, ..Hit::default() };
+        let took = Took {
+            heading: "Check the PR".into(),
+            said: "Check the PR.".into(),
+            links: vec![hit(1), hit(2)],
+            question: Some("Which one?".into()),
+            ..Took::default()
+        };
+        assert!(s.finish_intake(id, &took, NOW).unwrap());
+        let t = s.task(id).unwrap();
+        assert_eq!((t.title.as_str(), t.said.as_deref(), t.looking), ("Check the PR", Some("Check the PR."), false));
+        assert_eq!(s.links(id).unwrap().iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(), ["see", "pr"]);
+        assert_eq!(s.question(id).unwrap().as_deref(), Some("Which one?"));
+        assert_eq!((s.count_needing_you(NOW).unwrap(), s.count_unseen(NOW).unwrap()), (1, 1));
+        s.mark_read(id).unwrap();
+        assert_eq!((s.count_needing_you(NOW).unwrap(), s.count_unseen(NOW).unwrap()), (1, 0));
+        // The linked page brings its news to this task, and never closes it.
+        s.apply(&Item { open: false, ..item(2) }, false, &[], &[], false, NOW).unwrap();
+        assert_eq!(s.task(id).unwrap().status, Status::Todo);
+        // An answer starts another look; one that came too early does not count.
+        s.tell(id, " the second ", NOW).unwrap();
+        assert_eq!((s.question(id).unwrap(), s.task(id).unwrap().looking), (None, true));
+        assert!(!s.finish_intake(id, &took, NOW).unwrap());
+        let talk = s.talk(id).unwrap();
+        assert_eq!(talk.iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), ["question", "answer"]);
+        let again = Took { heading: "Other".into(), seen: talk[1].id, ..Took::default() };
+        assert!(s.finish_intake(id, &again, NOW).unwrap());
+        assert_eq!(s.task(id).unwrap().title, "Check the PR");
+        assert_eq!(s.count_needing_you(NOW).unwrap(), 0);
+    }
+
+    #[test]
+    fn activity_ends() {
+        let s = Store::in_memory().unwrap();
+        assert_eq!(s.activity(NOW).unwrap(), None);
+        s.set_activity("Checking GitHub", NOW).unwrap();
+        assert_eq!(s.activity(NOW + 5).unwrap().as_deref(), Some("Checking GitHub"));
+        assert_eq!(s.activity(NOW + 500).unwrap(), None);
+        s.set_activity("", NOW).unwrap();
+        assert_eq!(s.activity(NOW).unwrap(), None);
+    }
+
+    #[test]
+    fn checks_are_never_too_frequent() {
+        let s = Store::in_memory().unwrap();
+        let config = crate::config::Config::default();
+        assert_eq!(s.check_every(&config).unwrap(), 900);
+        for (minutes, seconds) in [("1", 900), ("45", 2700), ("x", 900)] {
+            s.set_state("check_minutes", minutes).unwrap();
+            assert_eq!(s.check_every(&config).unwrap(), seconds);
+        }
     }
 
     #[test]

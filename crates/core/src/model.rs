@@ -1,6 +1,8 @@
 /// What happened. The string form is what the database stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
+    /// Claude wants to know something about a task that the user typed.
+    Question,
     Mention,
     ReviewRequested,
     Assigned,
@@ -16,7 +18,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 11] = [
+        Kind::Question,
         Kind::Mention,
         Kind::ReviewRequested,
         Kind::Assigned,
@@ -31,6 +34,7 @@ impl Kind {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Kind::Question => "question",
             Kind::Mention => "mention",
             Kind::ReviewRequested => "review_requested",
             Kind::Assigned => "assigned",
@@ -50,6 +54,7 @@ impl Kind {
 
     pub fn label(self) -> &'static str {
         match self {
+            Kind::Question => "Question",
             Kind::Mention => "Mention",
             Kind::ReviewRequested => "Review",
             Kind::Assigned => "Assigned",
@@ -67,7 +72,8 @@ impl Kind {
     pub fn needs_you(self) -> bool {
         matches!(
             self,
-            Kind::Mention
+            Kind::Question
+                | Kind::Mention
                 | Kind::ReviewRequested
                 | Kind::Assigned
                 | Kind::BuildFailed
@@ -210,6 +216,10 @@ pub struct Task {
     pub note: Option<String>,
     /// The state that the note is about.
     pub note_for: Option<String>,
+    /// What the user typed, with spelling and grammar put right.
+    pub said: Option<String>,
+    /// Claude has yet to look at it, see [`crate::intake`].
+    pub looking: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -2,6 +2,7 @@ import { LineEdit, ScrollView, Switch, Palette, AboutSlint } from "std-widgets.s
 
 export struct EventRow { kind: string, text: string, when: string, url: string, tone: int, new: bool }
 export struct LinkRow { name: string, url: string }
+export struct TalkRow { you: bool, text: string }
 export struct TaskRow {
     id: int, title: string, line: string, status: string, category: int,
     badge: int, tone: int, progress: int,
@@ -9,10 +10,14 @@ export struct TaskRow {
     needs: [EventRow], updates: [EventRow], links: [LinkRow],
     /// A group of tasks: its id is negative, and its tasks follow it while it is open.
     group: bool,
+    /// The user's own words, and the conversation after it.
+    said: string, talk: [TalkRow], question: string, looking: bool,
     /// Shown above the row, for the first of its kind.
     section: string,
     /// Done or snoozed.
     away: bool,
+    /// Came in while the list was on screen.
+    fresh: bool,
     /// Shown inside an open group.
     child: bool,
 }
@@ -141,15 +146,39 @@ component Event inherits Focusable {
 
 component Heading inherits Text { font-size: 13px; font-weight: 700; color: Look.ink; }
 
+/// A line that moves while something is going on. It takes the place of the divider, so
+/// that nothing shifts when it comes and goes.
+component Working inherits Rectangle {
+    in property <bool> on;
+    height: 2px; clip: true;
+    background: Look.rule;
+    property <float> turn: mod(animation-tick() / 1.4s, 1);
+    if root.on: Rectangle {
+        width: 30%; height: 2px; background: Look.blue;
+        x: -self.width + (parent.width + self.width) * root.turn;
+    }
+}
+
 component Task inherits Rectangle {
+    // A new row slides open, so that the rows below it do not jump.
+    property <bool> there: !root.t.fresh;
+    property <float> grow: root.there ? 1 : 0;
+    animate grow { duration: 220ms; easing: ease-out; }
+    init => { root.there = true; }
+    height: inner.preferred-height * root.grow;
+    opacity: root.grow;
+    clip: root.grow < 1;
     in property <TaskRow> t;
     in property <[string]> snooze-choices;
     in property <[string]> categories;
     callback snooze(int);
     callback categorise(int);
+    /// Text being written, kept outside the row so that an update does not lose it.
+    in-out property <string> draft;
+    callback tell;
     callback toggle; callback act(string); callback visit(string);
     background: t.open && !t.group ? Look.raised : head.hover ? Look.raised : transparent;
-    VerticalLayout {
+    inner := VerticalLayout {
         Rectangle { height: 1px; background: Look.rule; }
         if root.t.section != "": Rectangle {
             height: 40px; background: Look.ground;
@@ -194,6 +223,23 @@ component Task inherits Rectangle {
                 spacing: 12px;
                 Text { horizontal-stretch: 1; text: root.t.status; font-size: 13px; color: Look.soft; wrap: word-wrap; vertical-alignment: center; }
                 if root.t.child: Btn { label: "Ungroup"; clicked => { root.act("leave"); } }
+            }
+            if root.t.said != "" || root.t.talk.length > 0: VerticalLayout {
+                spacing: 6px;
+                if root.t.said != "": Text { text: "“" + root.t.said + "”"; font-size: 13px; color: Look.ink; wrap: word-wrap; }
+                for l in root.t.talk: Text { text: (l.you ? "You: " : "Claude: ") + l.text; font-size: 13px; color: l.you ? Look.ink : Look.soft; wrap: word-wrap; }
+            }
+            if root.t.looking: Text { text: "Claude is looking into it…"; font-size: 13px; color: Look.soft; }
+            if root.t.question != "": Text { text: root.t.question; font-size: 14px; font-weight: 600; color: Look.blue; wrap: word-wrap; }
+            if !root.t.done: HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    horizontal-stretch: 1; height: 40px; font-size: 13px; text <=> root.draft;
+                    placeholder-text: root.t.question != "" ? "Your answer" : "Add context";
+                    accepted => { root.tell(); }
+                }
+                if root.t.question != "" || root.draft != "": Btn { label: root.t.question != "" ? "Answer" : "Add"; primary: root.draft != ""; clicked => { root.tell(); } }
+                if root.t.question != "": Btn { label: "Skip"; clicked => { root.act("skip"); } }
             }
             if root.t.needs.length > 0: VerticalLayout {
                 Heading { text: "Needs you"; }
@@ -324,6 +370,10 @@ export component Main inherits Window {
     callback toggle(int);
     in property <[string]> snooze-choices;
     callback snooze(int, int);
+    /// What the background program is doing.
+    in property <string> activity;
+    in-out property <string> draft;
+    callback tell(int, string);
     /// The last choice is to let the type follow the task.
     in property <[string]> categories;
     callback categorise(int, int);
@@ -337,6 +387,14 @@ export component Main inherits Window {
     in-out property <int> section;
     in property <bool> autostart;
     callback set-autostart(bool);
+    in property <[string]> interval-choices;
+    /// Place in the choices, or -1 for a time from the settings file.
+    in property <int> interval;
+    in property <string> last-check;
+    callback pick-interval(int);
+    callback check-now;
+    in property <bool> ai-intake;
+    callback set-ai-intake(bool);
     in property <bool> ai-notes;
     callback set-ai-notes(bool);
     in property <bool> ai-groups;
@@ -413,6 +471,23 @@ export component Main inherits Window {
                             title: "Group related tasks"; text: "Claude puts tasks that belong together in one row. Titles of open tasks are sent to it.";
                             on: root.ai-groups; changed-to(on) => { root.set-ai-groups(on); }
                         }
+                        if root.section == 1: Rectangle {
+                            background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
+                            VerticalLayout {
+                                padding: 16px; spacing: 10px;
+                                Text { text: "Check for updates of your work"; font-size: 15px; font-weight: 600; color: Look.ink; }
+                                Text { text: "How often Notifier looks for mentions, reviews and builds. " + root.last-check; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    for c[i] in root.interval-choices: Btn { label: c; primary: i == root.interval; clicked => { root.pick-interval(i); } }
+                                }
+                                HorizontalLayout { alignment: start; Btn { label: "Check now"; clicked => { root.check-now(); } } }
+                            }
+                        }
+                        if root.section == 1: SwitchCard {
+                            title: "Look after tasks you add"; text: "Claude writes a clear heading, links the pull request or issue it is about, and asks when something is unclear. What you type is sent to it.";
+                            on: root.ai-intake; changed-to(on) => { root.set-ai-intake(on); }
+                        }
                         if root.section == 1: SwitchCard {
                             title: "Sum up done and snoozed tasks"; text: "Claude writes how a task ended or what it waits for. Its title, reviews and last comments are sent to it.";
                             on: root.ai-notes; changed-to(on) => { root.set-ai-notes(on); }
@@ -448,6 +523,7 @@ export component Main inherits Window {
                 }
                 if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
             }
+            Working { on: root.activity != ""; }
             ScrollView {
                 vertical-stretch: 1;
                 horizontal-scrollbar-policy: always-off;
@@ -459,7 +535,9 @@ export component Main inherits Window {
                         snooze(i) => { root.snooze(t.id, i); }
                         categories: root.categories;
                         categorise(i) => { root.categorise(t.id, i); }
-                        toggle => { root.toggle(t.id); }
+                        draft <=> root.draft;
+                        tell => { root.tell(t.id, root.draft); }
+                        toggle => { root.draft = ""; root.toggle(t.id); }
                         act(what) => { root.act(t.id, what); }
                         visit(url) => { root.visit(t.id, url); }
                     }
@@ -471,6 +549,7 @@ export component Main inherits Window {
                 background: self.hover ? Look.raised : transparent;
                 clicked => { root.toggle-done(); }
                 Text { x: 20px; text: root.footer; font-size: 13px; color: Look.soft; }
+                if root.activity != "": Text { x: parent.width - self.width - 20px; text: root.activity + "…"; font-size: 13px; color: Look.blue; }
             }
         }
     }

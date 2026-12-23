@@ -6,10 +6,10 @@ use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
 use notifier_core::config::Config;
 use notifier_core::tools::{Access, Tool};
-use notifier_core::{autostart, config, groups, notes, now, open_url, tools, update, when};
+use notifier_core::{autostart, config, groups, intake, notes, now, open_url, tools, update, when};
 use slint::winit_030::{WinitWindowAccessor, winit};
-use slint::{ComponentHandle, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
-use std::cell::RefCell;
+use slint::{ComponentHandle, Model as _, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -25,14 +25,18 @@ const MARGIN: f64 = 12.0;
 /// Room for a panel at the bottom or top of the screen.
 const PANEL: f64 = 56.0;
 
+/// Minutes between checks that the settings page offers.
+const INTERVALS: [(i64, &str); 4] = [(15, "15 min"), (30, "30 min"), (45, "45 min"), (60, "1 hour")];
+
 struct State {
     store: Store,
     open: Option<i64>,
     open_groups: HashSet<i64>,
     /// Show done and snoozed tasks, not the open ones.
     away: bool,
-    /// What is on screen, to redraw only after a change.
-    shown: String,
+    /// The rows on screen, and what they print, to change only what is different.
+    rows: Rc<VecModel<TaskRow>>,
+    prints: Vec<(i32, String)>,
 }
 
 fn general_asked(args: &[String]) -> bool {
@@ -58,7 +62,8 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     // A popup can be about a task that just ended.
     let away = open.and_then(|id| store.task(id).ok()).is_some_and(|t| view::section(&t, now()).is_some());
-    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, shown: String::new() }));
+    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, rows: Rc::default(), prints: vec![] }));
+    ui.set_tasks(ModelRc::from(state.borrow().rows.clone()));
     ui.set_setup(setup);
     ui.set_first_run(first_run && !general);
     ui.set_section(i32::from(general));
@@ -85,6 +90,16 @@ pub fn run(args: &[String]) -> Result<()> {
         r(&|s| {
             let id = i64::from(id);
             if id < 0 {
+                // An open task keeps its group open, so close that as well.
+                let inside = match s.open {
+                    Some(t) => s.store.task(t)?.group_id == Some(-id),
+                    None => false,
+                };
+                if inside && let Some(old) = s.open.take() {
+                    s.store.mark_read(old)?;
+                    s.open_groups.remove(&-id);
+                    return Ok(());
+                }
                 if !s.open_groups.remove(&-id) {
                     s.open_groups.insert(-id);
                 }
@@ -108,6 +123,9 @@ pub fn run(args: &[String]) -> Result<()> {
             let id = i64::from(id);
             if what == "ungroup" {
                 return s.store.dissolve_group(-id);
+            }
+            if what == "skip" {
+                return s.store.skip_question(id);
             }
             if what == "leave" {
                 return s.store.leave_group(id);
@@ -163,18 +181,21 @@ pub fn run(args: &[String]) -> Result<()> {
     let r = run.clone();
     ui.on_refresh(move || r(&|_| Ok(())));
     let (r, weak, check) = (run.clone(), ui.as_weak(), checker.clone());
+    let sized = state.clone();
     ui.on_show_setup(move |on| {
         let Some(ui) = weak.upgrade() else { return };
         ui.set_setup(on);
         ui.set_first_run(false);
-        ui.window().with_winit_window(|w| place(&ui, w));
+        ui.window().with_winit_window(|w| place(&ui, w, &sized.borrow().store));
         if on {
             check.start(&ui, true);
         }
         r(&|s| s.store.set_state("onboarded", "1"));
     });
-    let r = run.clone();
+    let fixing: Rc<Cell<Option<std::time::Instant>>> = Rc::default();
+    let (r, clicked) = (run.clone(), fixing.clone());
     ui.on_fix_tool(move |name| {
+        clicked.set(Some(std::time::Instant::now() + Duration::from_secs(900)));
         r(&|s| {
             let known = s.store.tools()?;
             let Some(t) = known.iter().find(|t| name == t.tool.name()) else { return Ok(()) };
@@ -199,6 +220,26 @@ pub fn run(args: &[String]) -> Result<()> {
     });
     ui.set_version(update::VERSION.into());
     ui.set_can_update(update::supported());
+    let r = run.clone();
+    ui.set_interval_choices(model(INTERVALS.iter().map(|i| i.1.into()).collect()));
+    ui.on_pick_interval(move |i| {
+        r(&|s| match INTERVALS.get(i as usize) {
+            Some((minutes, _)) => s.store.set_state("check_minutes", &minutes.to_string()),
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
+    ui.on_check_now(move || r(&|s| s.store.set_state("sync_now", "1")));
+    let r = run.clone();
+    ui.on_set_ai_intake(move |on| r(&|s| s.store.set_state("ai_intake", if on { "on" } else { "off" })));
+    let r = run.clone();
+    let weak = ui.as_weak();
+    ui.on_tell(move |id, text| {
+        r(&|s| s.store.tell(id.into(), &text, now()));
+        if let Some(ui) = weak.upgrade().filter(|ui| ui.get_problem().is_empty()) {
+            ui.set_draft("".into());
+        }
+    });
     let r = run.clone();
     ui.on_set_ai_notes(move |on| r(&|s| s.store.set_state("ai_notes", if on { "on" } else { "off" })));
     let r = run.clone();
@@ -229,24 +270,47 @@ pub fn run(args: &[String]) -> Result<()> {
         let _ = slint::quit_event_loop();
     });
 
+    let waiting = fixing.clone();
     let timer = Timer::default();
+    let timed = state.clone();
     let weak = ui.as_weak();
-    timer.start(TimerMode::Repeated, Duration::from_secs(3), move || {
+    let (mut seen, mut ticks) = (0, 0);
+    timer.start(TimerMode::Repeated, Duration::from_millis(300), move || {
         if let Some(ui) = weak.upgrade() {
-            // Notice an install or sign-in soon after it happens.
-            if ui.get_setup() {
-                checker.start(&ui, false);
+            // Show what another program wrote at once. Redraw now and then for "5 min ago".
+            ticks = (ticks + 1) % 10;
+            // After a click on Install or Sign in, watch until the tool is ready.
+            if ticks == 0 && waiting.get().is_some_and(|until| std::time::Instant::now() < until) {
+                let ready = timed.borrow().store.tools().is_ok_and(|all| all.iter().all(|t| t.access == Access::Ok || t.enabled == Some(false)));
+                if ready {
+                    waiting.set(None);
+                } else {
+                    checker.start(&ui, false);
+                }
             }
-            refresh(&ui, &state);
+            let version = timed.borrow().store.data_version().unwrap_or(seen);
+            if version == seen && ticks != 0 {
+                return;
+            }
+            seen = version;
+            refresh(&ui, &timed);
         }
     });
 
+    let placed = state.clone();
+    // Open where it was last time. Moving it afterwards would show.
+    let last = state.borrow().store.state(place_key(&ui))?;
+    let last: Vec<i32> = last.iter().flat_map(|p| p.split(' ')).filter_map(|n| n.parse().ok()).collect();
+    if let [x, y, width, height] = last[..] {
+        ui.window().set_size(PhysicalSize::new(width as u32, height as u32));
+        ui.window().set_position(PhysicalPosition::new(x, y));
+    }
     ui.show()?;
     let weak = ui.as_weak();
     slint::spawn_local(async move {
         let Some(ui) = weak.upgrade() else { return };
         if let Ok(window) = ui.window().winit_window().await {
-            place(&ui, &window);
+            place(&ui, &window, &placed.borrow().store);
             if let Some(file) = std::env::var_os("NOTIFIER_SNAPSHOT") {
                 Timer::single_shot(Duration::from_millis(700), move || {
                     if let Err(e) = snapshot(&ui, file.as_ref()) {
@@ -303,6 +367,10 @@ fn check(tool: Tool, all: bool) -> Result<()> {
         return Ok(());
     }
     store.set_tool(tool, access, tool.problem(access), now())?;
+    if access == Access::Ok && old.is_some_and(|o| o != Access::Ok) {
+        // Just installed or signed in: use it now.
+        store.set_state("sync_now", "1")?;
+    }
     Ok(())
 }
 
@@ -396,24 +464,43 @@ fn snapshot(ui: &Main, file: &std::path::Path) -> Result<()> {
     Ok(std::fs::write(file, out)?)
 }
 
+/// The settings page is wider than the list.
+fn place_key(ui: &Main) -> &'static str {
+    if ui.get_setup() { "place_settings" } else { "place" }
+}
+
 /// Right edge of the main screen, almost full height.
-fn place(ui: &Main, window: &winit::window::Window) {
+fn place(ui: &Main, window: &winit::window::Window, store: &Store) {
     let Some(m) = window.primary_monitor().or_else(|| window.available_monitors().next()) else { return };
     let scale = window.scale_factor();
     let px = |v: f64| (v * scale).round() as i32;
     let (size, at) = (m.size(), m.position());
     let width = px(if ui.get_setup() { SETTINGS_WIDTH } else { WIDTH }).min(size.width as i32);
     let height = (size.height as i32 - 2 * px(PANEL)).max(px(300.0));
-    ui.window().set_size(PhysicalSize::new(width as u32, height as u32));
     let x = at.x + size.width as i32 - width - px(MARGIN);
     let y = at.y + size.height as i32 - height - px(PANEL);
-    ui.window().set_position(PhysicalPosition::new(x, y));
+    let size = PhysicalSize::new(width as u32, height as u32);
+    if ui.window().size() != size {
+        ui.window().set_size(size);
+    }
+    if ui.window().position() != PhysicalPosition::new(x, y) {
+        ui.window().set_position(PhysicalPosition::new(x, y));
+    }
+    if let Err(e) = store.set_state(place_key(ui), &format!("{x} {y} {width} {height}")) {
+        eprintln!("{e:#}");
+    }
     window.focus_window();
 }
 
 fn refresh(ui: &Main, state: &RefCell<State>) {
     let mut s = state.borrow_mut();
     ui.set_away(s.away);
+    let every = s.store.check_every(&Config::load().unwrap_or_default()).unwrap_or(900);
+    ui.set_interval(INTERVALS.iter().position(|i| i.0 * 60 == every).map_or(-1, |i| i as i32));
+    let last = s.store.state("github_last_sync").ok().flatten().and_then(|t| t.parse().ok());
+    ui.set_last_check(last.map(|t| format!("Last checked {}.", when::show(t))).unwrap_or_default().into());
+    ui.set_ai_intake(intake::enabled(&s.store).unwrap_or(false));
+    ui.set_activity(s.store.activity(now()).ok().flatten().unwrap_or_default().into());
     ui.set_ai_notes(notes::enabled(&s.store).unwrap_or(false));
     ui.set_ai_groups(groups::enabled(&s.store).unwrap_or(false));
     ui.set_auto_update(s.store.state("auto_update").ok().flatten().is_none_or(|v| v != "off"));
@@ -421,7 +508,7 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     match (tool_rows(&s.store), s.store.tools()) {
         (Ok(rows), Ok(known)) => {
             // Replace the lists only after a change, so that focus stays where it is.
-            if !slint::Model::iter(&ui.get_tools()).eq(rows.iter().cloned()) {
+            if !ui.get_tools().iter().eq(rows.iter().cloned()) {
                 ui.set_ready(rows.first().is_some_and(|gh| gh.tone == 0));
                 ui.set_tools(model(rows));
             }
@@ -434,23 +521,13 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
         Ok((headline, footer, tasks)) => {
             // The end of the day drops out of the menu in the afternoon.
             let choices: Vec<_> = when::snooze_choices_now().iter().map(|c| c.0.into()).collect();
-            if slint::Model::row_count(&ui.get_snooze_choices()) != choices.len() {
+            if ui.get_snooze_choices().row_count() != choices.len() {
                 ui.set_snooze_choices(model(choices));
             }
-            // Nested models compare by address, so compare what they print.
-            let mut shown = format!("{headline}{footer}");
-            for t in &tasks {
-                shown += &format!("{t:?}");
-                for part in [&t.needs, &t.updates] {
-                    shown += &format!("{:?}", slint::Model::iter(part).collect::<Vec<_>>());
-                }
-            }
-            if shown != s.shown {
-                s.shown = shown;
-                ui.set_headline(headline.into());
-                ui.set_footer(footer.into());
-                ui.set_tasks(model(tasks));
-            }
+            ui.set_headline(headline.into());
+            ui.set_footer(footer.into());
+            let State { rows, prints, .. } = &mut *s;
+            show_rows(rows, prints, tasks);
         }
     }
 }
@@ -478,6 +555,8 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
     let mut out = vec![];
     let mut group_of = vec![];
     let mut last = None;
+    let claude = s.store.tools()?.iter().any(|t| t.tool == Tool::Claude && t.access == Access::Ok && t.enabled != Some(false));
+    let ai = claude && intake::enabled(&s.store)?;
     for (section, t) in shown {
         let is_done = t.status == Status::Done;
         let first_of = section.filter(|x| last.replace(*x) != Some(*x));
@@ -493,12 +572,21 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
         }
         let (first, rest) = if open { view::rows(&events) } else { (vec![], vec![]) };
         let category = view::category(&t, &events);
+        let talk = if open { s.store.talk(t.id)? } else { vec![] };
+        let open_question = s.store.question(t.id)?;
+        // The open question has its own place.
+        let end = talk.len() - usize::from(open_question.is_some() && talk.last().is_some_and(|l| l.kind == "question"));
+        let talk = talk[..end].iter().map(|l| TalkRow { you: l.kind != "question", text: l.text.as_str().into() }).collect();
         group_of.push(t.group_id);
         let links = s.store.links(t.id)?;
         out.push(TaskRow {
             id: t.id as i32,
             title: t.title.as_str().into(),
             line: if section.is_some() { view::away_line(&t, &events) } else { view::line(&t, &events).unwrap_or_default() }.into(),
+            said: t.said.as_deref().filter(|_| open).unwrap_or_default().into(),
+            talk: model(talk),
+            question: open_question.unwrap_or_default().into(),
+            looking: t.looking && ai,
             section: first_of.map(|x| x.label()).unwrap_or_default().into(),
             away: section.is_some(),
             status: format!("{}, {}", category.label(), lower(&status)).into(),
@@ -514,6 +602,7 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
             updates: model(rest.iter().map(|r| event_row(r, now)).collect()),
             group: false,
             child: false,
+            fresh: false,
             links: model(links.iter().map(|l| LinkRow { name: l.reference.as_str().into(), url: l.url.as_str().into() }).collect()),
         });
     }
@@ -562,6 +651,52 @@ fn grouped(s: &State, rows: Vec<TaskRow>, group_of: &[Option<i64>]) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+/// Bring the list on screen up to date row by row. What did not change is left alone, so that
+/// nothing jumps, and a text field keeps its cursor.
+fn show_rows(shown: &VecModel<TaskRow>, prints: &mut Vec<(i32, String)>, new: Vec<TaskRow>) {
+    let first = prints.is_empty();
+    let mut place = 0;
+    while place < prints.len() {
+        if new.iter().any(|t| t.id == prints[place].0) {
+            place += 1;
+        } else {
+            prints.remove(place);
+            shown.remove(place);
+        }
+    }
+    // Another page of the list: everything is new, so nothing should slide.
+    let other = first || prints.is_empty();
+    for (i, mut t) in new.into_iter().enumerate() {
+        let print = print(&t);
+        match prints.iter().position(|p| p.0 == t.id) {
+            Some(at) => {
+                if at != i {
+                    let (p, row) = (prints.remove(at), shown.remove(at));
+                    prints.insert(i, p);
+                    shown.insert(i, row);
+                }
+                if prints[i].1 != print {
+                    shown.set_row_data(i, t);
+                    prints[i].1 = print;
+                }
+            }
+            None => {
+                t.fresh = !other;
+                prints.insert(i, (t.id, print));
+                shown.insert(i, t);
+            }
+        }
+    }
+}
+
+/// Everything a row shows. Nested models compare by address, so their content is printed.
+fn print(t: &TaskRow) -> String {
+    let events: Vec<EventRow> = t.needs.iter().chain(t.updates.iter()).collect();
+    let (talk, links): (Vec<TalkRow>, Vec<LinkRow>) = (t.talk.iter().collect(), t.links.iter().collect());
+    let flat = TaskRow { needs: ModelRc::default(), updates: ModelRc::default(), links: ModelRc::default(), talk: ModelRc::default(), ..t.clone() };
+    format!("{flat:?}{events:?}{}{talk:?}{links:?}", t.needs.row_count())
 }
 
 fn lower(s: &str) -> String {

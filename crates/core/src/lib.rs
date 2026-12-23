@@ -7,6 +7,7 @@ pub mod config;
 pub mod derive;
 pub mod github;
 pub mod groups;
+pub mod intake;
 pub mod model;
 pub mod notes;
 pub mod store;

@@ -78,7 +78,7 @@ Optional, in `~/.config/notifier/config.toml` on Linux,
 `%APPDATA%\notifier\config\config.toml` on Windows. Restart Notifier after a change. These are the defaults:
 
 ```toml
-poll_seconds = 60
+check_minutes = 15
 reminder_hours = 4        # 0 turns reminders off
 team_reviews = false      # also count review requests to your teams
 review_max_people = 2     # skip reviews where more people were asked; 0 lists all

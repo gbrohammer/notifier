@@ -62,7 +62,7 @@ pub fn line(task: &Task, events: &[StoredEvent]) -> Option<String> {
         return Some(format!("Due {}", when::show(due)));
     }
     let open = |e: &&StoredEvent| !e.resolved;
-    [Kind::Mention, Kind::BuildFailed, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
+    [Kind::Question, Kind::Mention, Kind::BuildFailed, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
         .into_iter()
         .find_map(|k| events.iter().filter(open).find(|e| e.kind == k))
         .or_else(|| events.iter().find(open))
@@ -141,7 +141,8 @@ pub struct Row<'a> {
 pub fn rows(events: &[StoredEvent]) -> (Vec<Row<'_>>, Vec<Row<'_>>) {
     let mut needs: Vec<Row> = vec![];
     let mut updates: Vec<Row> = vec![];
-    for e in events {
+    // Questions are shown with the conversation.
+    for e in events.iter().filter(|e| e.kind != Kind::Question) {
         let group = if e.kind.needs_you() && !e.resolved { &mut needs } else { &mut updates };
         let same = |r: &&mut Row| r.event.kind == e.kind && r.event.text == e.text && r.event.resolved == e.resolved;
         match group.iter_mut().find(same) {
@@ -153,6 +154,15 @@ pub fn rows(events: &[StoredEvent]) -> (Vec<Row<'_>>, Vec<Row<'_>>) {
         }
     }
     (needs, updates)
+}
+
+/// Text for the pointer on the tray icon.
+pub fn tray_text(needs: usize, unseen: usize) -> String {
+    match unseen {
+        0 => headline(needs),
+        1 => format!("{}. 1 has news.", headline(needs)),
+        n => format!("{}. {n} have news.", headline(needs)),
+    }
 }
 
 pub fn headline(needs: usize) -> String {

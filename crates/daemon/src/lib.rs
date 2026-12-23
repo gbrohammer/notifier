@@ -1,5 +1,7 @@
 //! Background service: polls GitHub, shows popups, and reminds.
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod badge;
 mod popup;
 #[cfg(target_os = "linux")]
 mod tray;
@@ -8,7 +10,7 @@ mod tray_native;
 mod window;
 
 use anyhow::{Context, Result};
-use notifier_core::{ai, autostart, groups, notes, update};
+use notifier_core::{ai, autostart, groups, intake, notes, update};
 use notifier_core::config::{self, Config};
 use notifier_core::model::{Fresh, Kind};
 use notifier_core::store::Store;
@@ -17,17 +19,13 @@ use notifier_core::tools::{Access, Tool};
 use popup::Popup;
 use std::time::Duration;
 
-const TICK: Duration = Duration::from_secs(15);
+const TICK: Duration = Duration::from_secs(60);
 /// Set for the program that takes over after an update.
 const RESTARTED: &str = "NOTIFIER_RESTARTED";
 const UPDATE_EVERY: i64 = 86400;
 /// At most this often, so that a busy hour does not cost a question per task.
 const GROUPS_EVERY: i64 = 600;
 const NOTES_EVERY: i64 = 60;
-const MAX_WAIT: i64 = 15 * 60;
-/// How often to ask the other tools whether they are signed in, and how often while one is not.
-const ACCESS_EVERY: i64 = 3600;
-const ACCESS_RETRY: i64 = 120;
 /// Failures in a row before Claude is asked what is wrong.
 const ASK_AFTER: u32 = 3;
 /// More new items than this in one go are shown as a single popup.
@@ -64,8 +62,8 @@ pub fn run() -> Result<()> {
 
     #[cfg(any(windows, target_os = "macos"))]
     return tray_native::run(move |proxy| {
-        let result = work(config, store, |needs, problem| {
-            let _ = proxy.send_event(tray_native::Msg::State(needs, problem));
+        let result = work(config, store, |needs, unseen, problem| {
+            let _ = proxy.send_event(tray_native::Msg::State(needs, unseen, problem));
         });
         if let Err(e) = result {
             eprintln!("{e:#}");
@@ -76,24 +74,23 @@ pub fn run() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let tray = tray::start();
-        work(config, store, |needs, problem| {
+        work(config, store, |needs, unseen, problem| {
             if let Some(tray) = &tray {
-                tray::update(tray, needs, problem);
+                tray::update(tray, needs, unseen, problem);
             }
         })
     }
 }
 
-fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) -> Result<()> {
-    println!("started, checking GitHub every {} s", config.poll_seconds);
+fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<String>)) -> Result<()> {
+    println!("started, checking GitHub every {} s", store.check_every(&config)?);
 
-    let normal = config.poll_seconds as i64;
-    let mut wait = normal;
     let mut failures = 0;
-    let mut next_sync = 0;
+    let mut last_sync = 0;
     let mut next_clean = 0;
     let mut next_groups = 0;
     let mut next_notes = 0;
+    let mut next_intake = 0;
     let mut next_access = 0;
     // Not at once: at login the network may not be up yet.
     let mut next_update = notifier_core::now() + 120;
@@ -102,13 +99,17 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) 
     loop {
         // Wall-clock times, so that a laptop waking from sleep checks at once.
         let now = notifier_core::now();
-        if now >= next_sync && !store.tool_is_off(Tool::Gh)? {
+        let every = store.check_every(&config)?;
+        let sync_now = store.state("sync_now")?.is_some_and(|s| s == "1");
+        if (sync_now || now >= last_sync + every) && !store.tool_is_off(Tool::Gh)? {
+            store.set_state("sync_now", "")?;
+            store.set_activity("Checking GitHub", now)?;
             match sync::github(&mut store, &config) {
                 Ok(outcome) => {
                     if failures > 0 {
                         println!("GitHub works again");
                     }
-                    (failures, wait) = (0, normal);
+                    failures = 0;
                     gh.update(&mut store, &config, Access::Ok, "");
                     announce(outcome, &config);
                 }
@@ -121,28 +122,24 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) 
                     };
                     gh.update(&mut store, &config, state, &format!("{e:#}"));
                     eprintln!("GitHub check failed: {e:#}");
-                    // While signed out, look often, so that signing in works at once.
-                    wait = if matches!(state, Access::SignedOut | Access::Missing) { normal } else { (wait * 2).min(MAX_WAIT) };
                     // Silence would look the same as "nothing new".
                     let known = store.tools()?.iter().any(|t| t.tool == Tool::Gh && t.problem.is_some());
-                    if failures == 5 && !known {
+                    if failures == 2 && !known {
                         Popup::info("Notifier cannot reach GitHub", &format!("{e:#}. It keeps trying.")).show();
                     }
                 }
             }
-            next_sync = notifier_core::now() + wait;
+            last_sync = notifier_core::now();
+            store.set_activity("", now)?;
         }
-        if now >= next_access {
-            next_access = now + ACCESS_EVERY;
+        if sync_now || now >= next_access {
+            next_access = now + every;
             for h in &mut others {
                 if store.tool_is_off(h.tool)? {
                     continue;
                 }
                 let (state, error) = h.tool.check(h.tool.name());
                 h.update(&mut store, &config, state, &error);
-                if matches!(state, Access::SignedOut | Access::Unknown) {
-                    next_access = now + ACCESS_RETRY;
-                }
             }
         }
         if let Err(e) = timers(&store, &config, now) {
@@ -151,14 +148,27 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) 
         let claude = store.tools()?.iter().any(|t| t.tool == Tool::Claude && t.access == Access::Ok && t.enabled != Some(false));
         if now >= next_groups && claude && groups::enabled(&store)? && groups::wanted(&store)? {
             next_groups = now + GROUPS_EVERY;
+            store.set_activity("Claude is grouping your tasks", now)?;
             if let Err(e) = groups::update(&mut store, &config) {
                 eprintln!("grouping: {e:#}");
                 next_groups = now + 3600;
             }
         }
         let github = !store.tool_is_off(Tool::Gh)? && failures == 0;
+        if now >= next_intake && claude && intake::enabled(&store)? && store.next_intake(now)?.is_some() {
+            store.set_activity("Claude is looking at your task", now)?;
+            match intake::next(&mut store, &config, github, now) {
+                Ok(None) => {}
+                Ok(Some(a)) => Popup::question(a.task_id, &a.question, &a.heading).show(),
+                Err(e) => {
+                    eprintln!("looking at a new task: {e:#}");
+                    next_intake = now + 300;
+                }
+            }
+        }
         if now >= next_notes && claude && github && notes::enabled(&store)? && !notes::wanted(&store, now)?.is_empty() {
             next_notes = now + NOTES_EVERY;
+            store.set_activity("Claude is summing up finished tasks", now)?;
             if let Err(e) = notes::update(&mut store, &config, now) {
                 eprintln!("notes: {e:#}");
                 next_notes = now + 3600;
@@ -169,6 +179,7 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) 
         if asked || (auto && now >= next_update && !store.tool_is_off(Tool::Gh)?) {
             next_update = now + UPDATE_EVERY;
             store.set_state("update_now", "")?;
+            store.set_activity("Looking for a new version", now)?;
             let status = match update_app(&config) {
                 Ok(true) => return restart(),
                 Ok(false) => "This is the newest version.".into(),
@@ -184,9 +195,26 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) 
             next_clean = now + 86400;
         }
         let problem = store.tools()?.into_iter().find_map(|t| t.problem);
-        show(store.count_needing_you(now)?, problem);
-        std::thread::sleep(TICK);
+        show(store.count_needing_you(now)?, store.count_unseen(now)?, problem);
+        // Writing only when needed, because every write wakes the window.
+        if store.activity(now)?.is_some() {
+            store.set_activity("", now)?;
+        }
+        pause(&store)?;
     }
+}
+
+/// Wait for the next round, but not after the window or the command-line tool changed
+/// something, so that a new task is looked at right away.
+fn pause(store: &Store) -> Result<()> {
+    let before = store.data_version()?;
+    for _ in 0..TICK.as_secs() / 2 {
+        std::thread::sleep(Duration::from_secs(2));
+        if store.data_version()? != before {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Install the newest release, if it is newer than this program.
@@ -301,6 +329,7 @@ fn announce(outcome: Outcome, config: &Config) {
 fn show_each(news: Vec<Fresh>, toast: bool) {
     for f in news {
         let title = match f.kind {
+            Kind::Question => "A question about your task",
             Kind::Mention => "You were mentioned",
             Kind::ReviewRequested => "Your review is wanted",
             Kind::Assigned => "Assigned to you",
@@ -327,6 +356,7 @@ fn counts(kinds: impl Iterator<Item = Kind>) -> String {
     for k in Kind::ALL {
         let n = all.iter().filter(|a| **a == k).count();
         let name = match k {
+            Kind::Question => "question",
             Kind::Mention => "mention",
             Kind::ReviewRequested => "review request",
             Kind::Assigned => "assignment",

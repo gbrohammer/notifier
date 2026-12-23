@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use notifier_core::config::Config;
 use notifier_core::model::{Category, Status};
 use notifier_core::store::Store;
-use notifier_core::{autostart, groups, notes, now, open_url, sync, tickets, tools, view, when};
+use notifier_core::{autostart, groups, intake, notes, now, open_url, sync, tickets, tools, view, when};
 use std::process::Command;
 
 /// Your tasks, mentions and reviews in one list.
@@ -50,6 +50,14 @@ enum Cmd {
     },
     /// Hide until later, such as 3h, tomorrow, "monday 9:30", or "change" for until something changes
     Snooze { id: i64, until: Vec<String> },
+    /// Answer the question about a task, or add context to it
+    Tell {
+        id: i64,
+        #[arg(required = true)]
+        text: Vec<String>,
+    },
+    /// Let Claude look at the next task you typed, now
+    Look,
     /// Say what kind of work a task is
     Type {
         id: i64,
@@ -139,7 +147,7 @@ fn main() -> Result<()> {
     }
     let mut store = Store::open_default()?;
     match command {
-        Cmd::List { all } => show::list(&store, all)?,
+        Cmd::List { all } => show::list(&store, &Config::load()?, all)?,
         Cmd::Show { id } => {
             show::one(&store, id)?;
             store.mark_read(id)?;
@@ -164,6 +172,11 @@ fn main() -> Result<()> {
             let t = store.snooze(id, until)?;
             println!("{} is hidden until {}", t.title, when::show(until));
         }
+        Cmd::Tell { id, text } => store.tell(id, &text.join(" "), now())?,
+        Cmd::Look => match intake::next(&mut store, &Config::load()?, true, now())? {
+            Some(a) => println!("{}: {}", a.heading, a.question),
+            None => println!("No questions."),
+        },
         Cmd::Type { id, category } => {
             let chosen = Category::parse(&category.to_lowercase());
             if chosen.is_none() && category != "auto" {
@@ -202,7 +215,7 @@ fn main() -> Result<()> {
         Cmd::Sync => {
             let outcome = sync::github(&mut store, &Config::load()?)?;
             println!("{} new", outcome.fresh.len());
-            show::list(&store, false)?;
+            show::list(&store, &Config::load()?, false)?;
         }
         Cmd::Service { .. } | Cmd::Daemon | Cmd::Window { .. } => unreachable!("handled above"),
     }

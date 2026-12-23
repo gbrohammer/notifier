@@ -2,12 +2,15 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// Checking more often would load the computer and the services for little gain.
+pub const MIN_CHECK_MINUTES: u64 = 15;
+
 /// Settings from `config.toml`. Every field is optional in the file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Seconds between GitHub checks. GitHub asks for at least 60.
-    pub poll_seconds: u64,
+    /// Minutes between checks of all sources, at least 15. The settings page overrides it.
+    pub check_minutes: u64,
     /// Hours before an unread item that needs you is shown again. 0 turns it off.
     pub reminder_hours: i64,
     /// Also treat review requests to your teams as requests to you.
@@ -34,7 +37,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            poll_seconds: 60,
+            check_minutes: MIN_CHECK_MINUTES,
             reminder_hours: 4,
             team_reviews: false,
             review_max_people: 2,
@@ -92,7 +95,7 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let mut c: Config =
+        let c: Config =
             toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
         for p in &c.popups {
             anyhow::ensure!(
@@ -101,7 +104,6 @@ impl Config {
                 path.display()
             );
         }
-        c.poll_seconds = c.poll_seconds.max(60);
         Ok(c)
     }
 }
