@@ -1,6 +1,7 @@
 use crate::derive::excerpt;
 use crate::github::Item;
 use crate::model::*;
+use crate::when::UNTIL_CHANGE;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::path::Path;
@@ -276,6 +277,12 @@ impl Store {
                 fresh.push(news(Kind::Closed, "Finished", &item.url));
             }
         }
+        if !fresh.is_empty() {
+            tx.execute(
+                "UPDATE tasks SET snoozed_until = NULL WHERE id = ?1 AND snoozed_until = ?2",
+                [task_id, UNTIL_CHANGE],
+            )?;
+        }
         let title: String =
             tx.query_row("SELECT title FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))?;
         tx.commit()?;
@@ -382,6 +389,16 @@ impl Store {
         Ok(q.query_map([], read_task)?.collect::<Result<_, _>>()?)
     }
 
+    /// Open tasks with something that needs the user, leaving out snoozed ones.
+    pub fn count_needing_you(&self, now: i64) -> Result<usize> {
+        let mut n = 0;
+        for t in self.tasks()? {
+            let snoozed = t.snoozed_until.is_some_and(|u| u > now);
+            n += usize::from(!snoozed && crate::view::needs_you(&t, &self.events(t.id)?));
+        }
+        Ok(n)
+    }
+
     /// Events of a task, newest first.
     pub fn events(&self, task_id: i64) -> Result<Vec<StoredEvent>> {
         let mut q = self.db.prepare(
@@ -451,7 +468,12 @@ impl Store {
 
     /// Tasks that have just become due.
     pub fn take_due(&self, now: i64) -> Result<Vec<Task>> {
-        self.timer("due_shown = 0 AND due_at <= ?1 AND snoozed_until IS NULL", "due_shown = 1", now)
+        // Becoming due counts as a change.
+        self.timer(
+            &format!("due_shown = 0 AND due_at <= ?1 AND (snoozed_until IS NULL OR snoozed_until = {UNTIL_CHANGE})"),
+            "due_shown = 1, snoozed_until = NULL",
+            now,
+        )
     }
 
     /// Tasks with something unread that needs the user, not shown for `hours`.
@@ -676,6 +698,29 @@ mod tests {
         assert_eq!((status(&s), s.tasks().unwrap().len()), (Status::Todo, 1));
         s.set_tool_problem("gh", None, NOW).unwrap();
         assert_eq!(status(&s), Status::Done);
+    }
+
+    #[test]
+    fn snoozing_until_a_change() {
+        let mut s = Store::in_memory().unwrap();
+        let e = [event("r", Kind::ReviewRequested)];
+        s.apply(&item(1), false, &e, &[], false, NOW).unwrap();
+        s.snooze(1, UNTIL_CHANGE).unwrap();
+        s.apply(&item(1), false, &e, &[], false, NOW).unwrap();
+        assert!(s.wake_snoozed(NOW + 9_999_999).unwrap().is_empty());
+        assert!(s.take_reminders(4, NOW + 9_999_999).unwrap().is_empty());
+        assert_eq!(s.count_needing_you(NOW).unwrap(), 0);
+        s.apply(&item(1), false, &[e[0].clone(), event("m", Kind::Mention)], &[], false, NOW).unwrap();
+        assert_eq!(s.task(1).unwrap().snoozed_until, None);
+        // A timed snooze is kept.
+        s.snooze(1, NOW + 500).unwrap();
+        s.apply(&item(1), false, &[e[0].clone(), event("m2", Kind::Mention)], &[], false, NOW).unwrap();
+        assert_eq!(s.task(1).unwrap().snoozed_until, Some(NOW + 500));
+
+        let id = s.add_task("Call", Some(NOW + 10), NOW).unwrap();
+        s.snooze(id, UNTIL_CHANGE).unwrap();
+        assert_eq!(s.take_due(NOW + 10).unwrap().len(), 1);
+        assert_eq!(s.task(id).unwrap().snoozed_until, None);
     }
 
     #[test]

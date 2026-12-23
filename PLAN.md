@@ -17,9 +17,9 @@ failed builds and ticket changes become tasks that stay until you handle them.
 | Part | Job |
 |---|---|
 | `notifier-core` | database, sources, rules |
-| `notifier-daemon` | polls, shows popups and reminders |
+| `notifier-daemon` | polls, shows popups and reminders, tray icon |
 | `notifier` | command-line tool |
-| `notifier-ui` (step 4) | Slint window, only in memory while open |
+| `notifier-ui` | Slint window, only in memory while open |
 
 | Source | Through |
 |---|---|
@@ -34,7 +34,8 @@ failed builds and ticket changes become tasks that stay until you handle them.
 2. **Jira and Confluence**: notifications, ticket links, ticket status changes.
 3. **AI**: one-line and longer summaries, estimated progress, link suggestions,
    quick add in plain language, daily digest, `notifier continue`.
-4. **Slint window**: design A.
+4. **Slint window**: design A. The first version is done; the progress bar, longer
+   summaries and Continue in Claude come with step 3.
 
 ## Task behaviour
 
@@ -46,6 +47,11 @@ failed builds and ticket changes become tasks that stay until you handle them.
 - A build failure clears when the check passes.
 - A new mention or review request reopens a finished task.
 - A tool that is signed out becomes a task, which closes after signing in.
+
+- Snooze: 3 hours, end of day (17:00), tomorrow (9:00), or until something changes.
+- Every new or changed task shows a short message. Those that need you stay on screen.
+- Unexpected tool errors are explained by Claude, on by default. The error text is
+  sent; nothing Claude suggests is run.
 
 ## Ticket status changes (step 2)
 

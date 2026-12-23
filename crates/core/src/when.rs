@@ -67,6 +67,30 @@ fn weekday(d: &str) -> Option<civil::Weekday> {
     })
 }
 
+/// Snoozed until something changes on the task.
+pub const UNTIL_CHANGE: i64 = i64::MAX;
+const DAY_ENDS: i8 = 17;
+
+/// The choices of the snooze menu, as a label and a time.
+pub fn snooze_choices(now: &ZonedDateTime) -> Vec<(&'static str, i64)> {
+    let mut out = vec![("3 hours", now.timestamp().as_second() + 3 * 3600)];
+    // Pointless once the working day is nearly over.
+    if now.hour() < DAY_ENDS - 1
+        && let Ok(end) = parse(&format!("{DAY_ENDS}:00"), now)
+    {
+        out.push(("End of day", end));
+    }
+    if let Ok(t) = parse("tomorrow", now) {
+        out.push(("Tomorrow", t));
+    }
+    out.push(("Until something changes", UNTIL_CHANGE));
+    out
+}
+
+pub fn snooze_choices_now() -> Vec<(&'static str, i64)> {
+    snooze_choices(&ZonedDateTime::now())
+}
+
 /// Short age, such as `12 min` or `3 d`.
 pub fn ago(at: i64, now: i64) -> String {
     let s = (now - at).max(0);
@@ -80,6 +104,9 @@ pub fn ago(at: i64, now: i64) -> String {
 
 /// Local date and time for a due or snooze time.
 pub fn show(at: i64) -> String {
+    if at == UNTIL_CHANGE {
+        return "something changes".into();
+    }
     let Ok(ts) = jiff::Timestamp::from_second(at) else { return String::new() };
     let z = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
     let today = ZonedDateTime::now().date();
@@ -123,6 +150,18 @@ mod tests {
         assert_eq!(at("Tomorrow at 14:00"), "2026-12-24 14:00");
         assert_eq!(at("monday 10"), "2026-12-28 10:00");
         assert_eq!(at("2026-12-24 08:15"), "2026-12-24 08:15");
+    }
+
+    #[test]
+    fn snooze_menu_fits_the_time_of_day() {
+        let labels = |t: &str| -> Vec<&str> {
+            let now: ZonedDateTime = format!("2026-12-23T{t}:00+01:00[Europe/Berlin]").parse().unwrap();
+            let c = snooze_choices(&now);
+            assert!(c.iter().all(|c| c.1 > now.timestamp().as_second()));
+            c.into_iter().map(|c| c.0).collect()
+        };
+        assert_eq!(labels("10:00"), ["3 hours", "End of day", "Tomorrow", "Until something changes"]);
+        assert_eq!(labels("16:30"), ["3 hours", "Tomorrow", "Until something changes"]);
     }
 
     #[test]

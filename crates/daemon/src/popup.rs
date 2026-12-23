@@ -2,8 +2,6 @@ use notifier_core::model::Status;
 use notifier_core::store::Store;
 use notify_rust::{Notification, Timeout};
 
-const SNOOZE_HOURS: i64 = 3;
-
 /// A desktop popup, optionally about one task.
 pub struct Popup {
     task: Option<(i64, String)>,
@@ -40,7 +38,7 @@ impl Popup {
                 n.action("default", "Open").action("open", "Open");
             }
             if !self.brief {
-                n.action("snooze", &format!("Snooze {SNOOZE_HOURS} h")).action("done", "Done");
+                n.action("snooze", "Snooze…").action("done", "Done");
             }
         }
         let handle = match n.show() {
@@ -74,13 +72,37 @@ fn act(action: &str, id: i64, url: &str) -> anyhow::Result<()> {
             notifier_core::open_url(url)?;
         }
         "snooze" => {
-            Store::open_default()?.snooze(id, now + SNOOZE_HOURS * 3600)?;
+            ask_how_long(id)?;
         }
         "done" => {
             Store::open_default()?.set_status(id, Status::Done, now)?;
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// A second popup with the snooze choices as buttons.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn ask_how_long(id: i64) -> anyhow::Result<()> {
+    let title = Store::open_default()?.task(id)?.title;
+    let choices = notifier_core::when::snooze_choices_now();
+    let mut n = Notification::new();
+    n.appname("Notifier").summary("Snooze for how long?").body(&escape(&title)).timeout(Timeout::Never);
+    n.icon("preferences-desktop-notification");
+    for (i, (label, _)) in choices.iter().enumerate() {
+        n.action(&i.to_string(), label);
+    }
+    let mut picked = None;
+    n.show()?.wait_for_action(|a| picked = a.parse::<usize>().ok());
+    if let Some((_, until)) = picked.and_then(|i| choices.get(i)) {
+        Store::open_default()?.snooze(id, *until)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn ask_how_long(_: i64) -> anyhow::Result<()> {
     Ok(())
 }
 

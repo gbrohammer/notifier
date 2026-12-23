@@ -9,6 +9,7 @@ pub mod store;
 pub mod sync;
 pub mod tickets;
 pub mod tools;
+pub mod view;
 pub mod when;
 
 /// Current time in Unix seconds.

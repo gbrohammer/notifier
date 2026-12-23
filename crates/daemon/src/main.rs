@@ -1,6 +1,8 @@
 //! Background service: polls GitHub, shows popups, and reminds.
 
 mod popup;
+#[cfg(target_os = "linux")]
+mod tray;
 
 use anyhow::{Context, Result};
 use notifier_core::ai;
@@ -30,6 +32,9 @@ fn main() -> Result<()> {
         anyhow::bail!("notifier-daemon is already running");
     }
     println!("started, checking GitHub every {} s", config.poll_seconds);
+
+    #[cfg(target_os = "linux")]
+    let tray = tray::start();
 
     let normal = config.poll_seconds as i64;
     let mut wait = normal;
@@ -87,6 +92,10 @@ fn main() -> Result<()> {
         if now >= next_clean {
             store.clean(now).context("cleaning up")?;
             next_clean = now + 86400;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(tray) = &tray {
+            tray::update(tray, store.count_needing_you(now)?);
         }
         std::thread::sleep(TICK);
     }

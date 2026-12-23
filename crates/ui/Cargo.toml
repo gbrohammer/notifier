@@ -1,0 +1,21 @@
+[package]
+name = "notifier-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+notifier-core.workspace = true
+anyhow.workspace = true
+# The software renderer keeps the graphics stack, and its memory, out of the process.
+slint = { version = "1.19", default-features = false, features = [
+    "std", "compat-1-2", "backend-winit-x11", "renderer-software", "accessibility", "unstable-winit-030",
+] }
+# Not used directly: switches on loading fontconfig at run time, so that building needs no
+# development packages.
+fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
+
+[build-dependencies]
+slint-build = "1.19"
+fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }

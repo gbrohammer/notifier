@@ -9,11 +9,16 @@ Needs Rust and a signed-in GitHub CLI (`gh auth login`).
 
 ```sh
 cargo build --release
-install -Dm755 -t ~/.local/bin target/release/notifier target/release/notifier-daemon
+install -Dm755 -t ~/.local/bin target/release/notifier{,-daemon,-ui}
 notifier service install
 ```
 
 To update, run the same three commands.
+
+## Window
+
+Click the bell in the system tray to open or close the task window, on the right of
+the main screen. Esc closes it too. It only uses memory while it is open.
 
 ## Use
 
@@ -23,7 +28,7 @@ notifier show 3             # events and links of one task
 notifier open 3             # open its page
 notifier add Call Tom --due "tomorrow 10:00"
 notifier start 3            # also: wait, todo, done
-notifier snooze 3 2h
+notifier snooze 3 2h         # or: tomorrow, change (until something changes)
 notifier link 3 ABC-123
 notifier service status     # also: install, uninstall
 ```

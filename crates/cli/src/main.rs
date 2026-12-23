@@ -45,7 +45,7 @@ enum Cmd {
         #[arg(required = true)]
         ids: Vec<i64>,
     },
-    /// Hide until later, such as 3h, tomorrow or "monday 9:30"
+    /// Hide until later, such as 3h, tomorrow, "monday 9:30", or "change" for until something changes
     Snooze { id: i64, until: Vec<String> },
     /// Open the task's page in the browser
     Open { id: i64 },
@@ -88,7 +88,7 @@ fn main() -> Result<()> {
         }
         Cmd::Snooze { id, until } => {
             let text = if until.is_empty() { "3h".into() } else { until.join(" ") };
-            let until = when::parse_local(&text)?;
+            let until = if text == "change" { when::UNTIL_CHANGE } else { when::parse_local(&text)? };
             let t = store.snooze(id, until)?;
             println!("{} is hidden until {}", t.title, when::show(until));
         }

@@ -1,6 +1,7 @@
 use anyhow::Result;
-use notifier_core::model::{Kind, Status, StoredEvent, Task};
+use notifier_core::model::{Status, StoredEvent};
 use notifier_core::store::Store;
+use notifier_core::view::{self, Tone};
 use notifier_core::{now, when};
 use std::io::{IsTerminal, Write};
 
@@ -22,34 +23,13 @@ fn print(text: &str) -> Result<()> {
     }
 }
 
-/// One badge: how many new events, coloured by the most urgent.
 fn badge(events: &[StoredEvent]) -> String {
-    let new: Vec<&StoredEvent> = events.iter().filter(|e| !e.read && !e.resolved).collect();
-    if new.is_empty() {
-        return String::new();
+    match view::badge(events) {
+        None => String::new(),
+        Some((n, Tone::Broken)) => paint(RED, &format!("({n} new)")),
+        Some((n, Tone::NeedsYou)) => paint(BLUE, &format!("({n} new)")),
+        Some((n, Tone::Quiet)) => paint(GREY, &format!("({n} new)")),
     }
-    let (color, note) = if new.iter().any(|e| e.kind == Kind::BuildFailed) {
-        (RED, " build failed")
-    } else if new.iter().any(|e| e.kind.needs_you()) {
-        (BLUE, "")
-    } else {
-        (GREY, "")
-    };
-    paint(color, &format!("({} new{note})", new.len()))
-}
-
-/// The most useful single line about a task.
-fn line(task: &Task, events: &[StoredEvent]) -> Option<String> {
-    if let Some(due) = task.due_at.filter(|_| task.status != Status::Done) {
-        return Some(format!("Due {}", when::show(due)));
-    }
-    let open = |e: &&StoredEvent| !e.resolved;
-    let urgent = |k: Kind| events.iter().filter(open).find(|e| e.kind == k);
-    [Kind::SignIn, Kind::Mention, Kind::BuildFailed, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
-        .into_iter()
-        .find_map(urgent)
-        .or_else(|| events.iter().find(open))
-        .map(|e| e.text.clone())
 }
 
 pub fn list(store: &Store, all: bool) -> Result<()> {
@@ -63,23 +43,18 @@ pub fn list(store: &Store, all: bool) -> Result<()> {
             continue;
         }
         let events = store.events(t.id)?;
-        needs += i32::from(t.status != Status::Done && events.iter().any(|e| !e.resolved && e.kind.needs_you()));
+        needs += usize::from(view::needs_you(&t, &events));
         out += &format!("{:>4}  {}  {}\n", t.id, paint(BOLD, &t.title), badge(&events));
         let mut second = t.status.label().to_string();
         if snoozed {
             second += &format!(", snoozed until {}", when::show(t.snoozed_until.unwrap_or(now)));
         }
-        if let Some(l) = line(&t, &events) {
+        if let Some(l) = view::line(&t, &events) {
             second += &format!(" · {l}");
         }
         out += &format!("      {}\n", paint(GREY, &second));
     }
-    let head = match needs {
-        0 => "Nothing needs you right now".to_string(),
-        1 => "1 task needs you".to_string(),
-        n => format!("{n} tasks need you"),
-    };
-    out = format!("{}\n\n{out}", paint(BOLD, &head));
+    out = format!("{}\n\n{out}", paint(BOLD, &view::headline(needs)));
     if hidden > 0 {
         out += &format!("\n{hidden} snoozed, shown with --all\n");
     }
@@ -106,24 +81,13 @@ pub fn one(store: &Store, id: i64) -> Result<()> {
     }
     out += "\n";
 
-    let (needs, updates): (Vec<_>, Vec<_>) = events.iter().partition(|e| e.kind.needs_you() && !e.resolved);
+    let (needs, updates) = view::rows(&events);
     for (name, group) in [("Needs you", needs), ("Updates", updates)] {
         if group.is_empty() {
             continue;
         }
         out += &format!("\n{}\n", paint(BOLD, name));
-        // Repeats of the same thing share a line.
-        let mut rows: Vec<(&StoredEvent, usize, bool)> = vec![];
-        for e in group {
-            match rows.iter_mut().find(|r| r.0.text == e.text && r.0.kind == e.kind && r.0.resolved == e.resolved) {
-                Some(r) => {
-                    r.1 += 1;
-                    r.2 |= !e.read;
-                }
-                None => rows.push((e, 1, !e.read)),
-            }
-        }
-        for (e, n, new) in rows {
+        for view::Row { event: e, times: n, new } in group {
             let mark = if new { "*" } else { " " };
             let times = if n > 1 { format!(" ({n} times)") } else { String::new() };
             let over = if e.resolved { ", handled" } else { "" };

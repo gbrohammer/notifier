@@ -1,0 +1,235 @@
+import { LineEdit, ScrollView, Palette } from "std-widgets.slint";
+
+export struct EventRow { kind: string, text: string, when: string, url: string, tone: int, new: bool }
+export struct LinkRow { name: string, url: string }
+export struct TaskRow {
+    id: int, title: string, line: string, status: string,
+    badge: int, tone: int, progress: int,
+    open: bool, done: bool, started: bool, page: string,
+    needs: [EventRow], updates: [EventRow], links: [LinkRow],
+}
+
+global Look {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <brush> ground: dark ? #1f2226 : #fcfcfc;
+    out property <brush> raised: dark ? #282c31 : #f4f6f8;
+    out property <brush> rule: dark ? #3a3f45 : #e3e5e7;
+    out property <brush> ink: dark ? #eceef0 : #232629;
+    out property <brush> soft: dark ? #a9b0b7 : #555b61;
+    out property <brush> blue: dark ? #7cc0ec : #17608f;
+    out property <brush> red: dark ? #ff9d94 : #a8231b;
+    out property <brush> track: dark ? #454b52 : #d9dcdf;
+}
+
+component Focusable inherits Rectangle {
+    in property <string> label;
+    out property <bool> hover: touch.has-hover;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: scope;
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    @children
+    Rectangle { border-width: scope.has-focus ? 2px : 0px; border-color: Look.blue; border-radius: 5px; }
+}
+
+component Btn inherits Focusable {
+    in property <bool> primary;
+    height: 40px;
+    border-radius: 5px;
+    border-width: primary ? 0px : 1px;
+    border-color: Look.track;
+    background: primary ? #17608f : self.hover ? Look.rule : Look.ground;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 14px;
+        Text { text: root.label; color: root.primary ? white : Look.ink; font-size: 14px; font-weight: root.primary ? 600 : 400; vertical-alignment: center; }
+    }
+}
+
+component SnoozeButton inherits Btn {
+    in property <[string]> choices;
+    callback picked(int);
+    label: "Snooze…";
+    clicked => { menu.show(); }
+    menu := PopupWindow {
+        // Above the button, so that it stays inside the window for the last task.
+        x: 0; y: -self.height - 4px;
+        width: 210px; height: root.choices.length * 40px + 8px;
+        Rectangle {
+            background: Look.ground; border-width: 1px; border-color: Look.track; border-radius: 6px;
+            VerticalLayout {
+                padding: 4px;
+                for c[i] in root.choices: Focusable {
+                    height: 40px; label: c; border-radius: 4px;
+                    background: self.hover ? Look.rule : transparent;
+                    clicked => { root.picked(i); }
+                    Text { x: 12px; text: c; font-size: 14px; color: Look.ink; }
+                }
+            }
+        }
+    }
+}
+
+component Event inherits Focusable {
+    in property <EventRow> data;
+    label: data.kind + ": " + data.text;
+    background: self.hover && data.url != "" ? Look.rule : transparent;
+    HorizontalLayout {
+        spacing: 10px; padding-top: 7px; padding-bottom: 7px;
+        Text { width: 66px; text: root.data.kind; font-size: 13px; font-weight: 600; color: root.data.tone == 1 ? Look.red : root.data.tone == 2 ? Look.blue : Look.soft; }
+        Text { horizontal-stretch: 1; text: root.data.text; font-size: 13px; font-weight: root.data.new ? 600 : 400; color: Look.ink; wrap: word-wrap; }
+        Text { text: root.data.when; font-size: 13px; color: Look.soft; }
+    }
+}
+
+component Heading inherits Text { font-size: 13px; font-weight: 700; color: Look.ink; }
+
+component Task inherits Rectangle {
+    in property <TaskRow> t;
+    in property <[string]> snooze-choices;
+    callback snooze(int);
+    callback toggle; callback act(string); callback visit(string);
+    background: t.open ? Look.raised : head.hover ? Look.raised : transparent;
+    VerticalLayout {
+        Rectangle { height: 1px; background: Look.rule; }
+        head := Focusable {
+            label: root.t.title + ". " + root.t.line + (root.t.badge > 0 ? ". " + root.t.badge + " new" : "");
+            clicked => { root.toggle(); }
+            HorizontalLayout {
+                padding: 12px; padding-left: 20px; padding-right: 20px; spacing: 14px;
+                VerticalLayout {
+                    horizontal-stretch: 1; spacing: 3px; alignment: center;
+                    Text { text: root.t.title; font-size: 15px; font-weight: 600; color: Look.ink; wrap: word-wrap; }
+                    if !root.t.open && root.t.line != "": Text { text: root.t.line; font-size: 13px; color: Look.soft; overflow: elide; }
+                }
+                if root.t.progress >= 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 64px; height: 6px; border-radius: 3px; background: Look.track; clip: true;
+                        Rectangle { x: 0; width: parent.width * root.t.progress / 100; background: Look.blue; }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center; width: 28px;
+                    if root.t.badge > 0: Rectangle {
+                        height: 24px; border-radius: 12px;
+                        background: root.t.tone == 1 ? #a8231b : root.t.tone == 2 ? #cfe3f1 : #e2e4e7;
+                        Text { text: root.t.badge; font-size: 13px; font-weight: 700; color: root.t.tone == 1 ? white : root.t.tone == 2 ? #124e75 : #41474d; }
+                    }
+                }
+            }
+        }
+        if root.t.open: VerticalLayout {
+            padding-left: 20px; padding-right: 20px; padding-bottom: 18px; spacing: 14px;
+            Text { text: root.t.status; font-size: 13px; color: Look.soft; }
+            if root.t.needs.length > 0: VerticalLayout {
+                Heading { text: "Needs you"; }
+                for e in root.t.needs: Event { data: e; clicked => { root.visit(e.url); } }
+            }
+            if root.t.updates.length > 0: VerticalLayout {
+                Heading { text: "Updates"; }
+                for e in root.t.updates: Event { data: e; clicked => { root.visit(e.url); } }
+            }
+            if root.t.links.length > 0: VerticalLayout {
+                spacing: 2px;
+                Heading { text: "Links"; }
+                for l in root.t.links: Focusable {
+                    label: l.name;
+                    clicked => { root.visit(l.url); }
+                    HorizontalLayout { padding-top: 4px; padding-bottom: 4px; Text { text: l.name; font-size: 13px; color: l.url != "" ? Look.blue : Look.ink; overflow: elide; } }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                if root.t.page != "": Btn { label: "Open"; primary: true; clicked => { root.visit(root.t.page); } }
+                if !root.t.done && !root.t.started: Btn { label: "Start"; clicked => { root.act("start"); } }
+                if !root.t.done: SnoozeButton { choices: root.snooze-choices; picked(i) => { root.snooze(i); } }
+                if !root.t.done: Btn { label: "Done"; clicked => { root.act("done"); } }
+                if root.t.done: Btn { label: "Reopen"; clicked => { root.act("todo"); } }
+            }
+        }
+    }
+}
+
+export component Main inherits Window {
+    in property <string> headline;
+    in property <string> footer;
+    in property <string> problem;
+    in property <[TaskRow]> tasks;
+    callback add(string);
+    callback toggle(int);
+    in property <[string]> snooze-choices;
+    callback snooze(int, int);
+    callback act(int, string);
+    callback visit(int, string);
+    callback toggle-done;
+    callback dismiss;
+
+    title: "Notifier";
+    icon: @image-url("icon.svg");
+    no-frame: true;
+    always-on-top: true;
+    preferred-width: 480px;
+    min-width: 360px;
+    min-height: 300px;
+    background: Look.ground;
+    default-font-family: "Noto Sans";
+    forward-focus: keys;
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.dismiss(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            VerticalLayout {
+                padding: 20px; padding-bottom: 16px; spacing: 14px;
+                HorizontalLayout {
+                    Text { horizontal-stretch: 1; text: root.headline; font-size: 20px; font-weight: 700; color: Look.ink; vertical-alignment: center; }
+                    Focusable {
+                        label: "Close"; width: 32px; height: 32px; border-radius: 5px;
+                        background: self.hover ? Look.rule : transparent;
+                        clicked => { root.dismiss(); }
+                        Path { width: 12px; height: 12px; viewbox-width: 12; viewbox-height: 12; stroke: Look.soft; stroke-width: 1.8px; commands: "M1 1 L11 11 M11 1 L1 11"; }
+                    }
+                }
+                input := LineEdit {
+                    height: 44px; font-size: 14px; placeholder-text: "Add a task";
+                    accepted(text) => { root.add(text); self.text = ""; }
+                }
+                if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    alignment: start;
+                    for t in root.tasks: Task {
+                        t: t;
+                        snooze-choices: root.snooze-choices;
+                        snooze(i) => { root.snooze(t.id, i); }
+                        toggle => { root.toggle(t.id); }
+                        act(what) => { root.act(t.id, what); }
+                        visit(url) => { root.visit(t.id, url); }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Look.rule; }
+            Focusable {
+                height: 48px; label: root.footer;
+                background: self.hover ? Look.raised : transparent;
+                clicked => { root.toggle-done(); }
+                Text { x: 20px; text: root.footer; font-size: 13px; color: Look.soft; }
+            }
+        }
+    }
+    Rectangle { border-width: 1px; border-color: Look.track; }
+}
