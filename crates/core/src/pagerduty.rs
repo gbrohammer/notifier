@@ -16,8 +16,8 @@ const KEY: &str = "pagerduty";
 /// A key works in the region of its account, so both are tried.
 const REGIONS: [&str; 2] = ["https://api.pagerduty.com", "https://api.eu.pagerduty.com"];
 pub const LINK: &str = "incident";
-/// The list of colleagues is read again after this long.
-const PEOPLE_AGE: i64 = 86400;
+/// The lists of colleagues and services are read again after this long.
+const NAMES_AGE: i64 = 86400;
 
 pub const STEPS: &str = "1. In PagerDuty, open your picture > My Profile > User Settings.\n\
 2. Under API Access, choose Create API User Token, and copy the key.\n\
@@ -42,7 +42,7 @@ struct Me {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct People {
+struct Names {
     read_at: i64,
     /// Id and name.
     all: Vec<(String, String)>,
@@ -60,6 +60,8 @@ pub struct Incident {
     pub title: String,
     pub url: String,
     pub urgent: bool,
+    /// Assigned to the user, not only in a service that they follow.
+    pub mine: bool,
     pub service: String,
     pub service_name: String,
     pub changed: String,
@@ -113,18 +115,26 @@ impl Api {
         Ok(all)
     }
 
-    /// What is assigned to the user and not resolved.
-    pub fn incidents(&self) -> Result<Vec<Incident>> {
-        let id = &self.me.id;
+    /// What is not resolved, and assigned to the user or in one of these services.
+    pub fn incidents(&self, services: &[(String, String)]) -> Result<Vec<Incident>> {
         // Without date_range, only the last month would come back.
-        let path = format!("/incidents?date_range=all&statuses%5B%5D=triggered&statuses%5B%5D=acknowledged&user_ids%5B%5D={id}");
-        Ok(self.list(&path, "incidents")?.iter().filter_map(incident).collect())
+        let open = "/incidents?date_range=all&statuses%5B%5D=triggered&statuses%5B%5D=acknowledged";
+        let own = self.list(&format!("{open}&user_ids%5B%5D={}", self.me.id), "incidents")?;
+        let mut all: Vec<Incident> = own.iter().filter_map(|v| incident(v, true)).collect();
+        // Some at a time, because an address has a limited length.
+        for some in services.chunks(40) {
+            let ids: String = some.iter().map(|s| format!("&service_ids%5B%5D={}", s.0)).collect();
+            for v in self.list(&format!("{open}{ids}"), "incidents")? {
+                all.extend(incident(&v, false).filter(|i| !all.iter().any(|a| a.id == i.id)));
+            }
+        }
+        Ok(all)
     }
 
-    fn people(&self) -> Result<Vec<(String, String)>> {
+    fn names(&self, list: &str) -> Result<Vec<(String, String)>> {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        let mut all: Vec<_> = self.list("/users", "users")?.iter().map(|u| (text(&u["id"]), text(&u["name"]))).collect();
-        all.retain(|p| p.0 != self.me.id && !p.0.is_empty());
+        let mut all: Vec<_> = self.list(&format!("/{list}"), list)?.iter().map(|u| (text(&u["id"]), text(&u["name"]))).collect();
+        all.retain(|p| p.0 != self.me.id && place(&p.0).is_ok());
         all.sort_by_key(|p| p.1.to_lowercase());
         Ok(all)
     }
@@ -162,13 +172,14 @@ fn place(id: &str) -> Result<String> {
     Ok(format!("/incidents/{id}"))
 }
 
-fn incident(v: &Value) -> Option<Incident> {
+fn incident(v: &Value, mine: bool) -> Option<Incident> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     Some(Incident {
         id: v["id"].as_str()?.into(),
         title: text(&v["title"]),
         url: text(&v["html_url"]),
         urgent: v["urgency"] == "high",
+        mine,
         service: text(&v["service"]["id"]),
         service_name: text(&v["service"]["summary"]),
         changed: text(&v["last_status_change_at"]),
@@ -193,20 +204,44 @@ impl Incident {
 
     pub fn event(&self) -> Event {
         let level = if self.urgent { "High urgency" } else { "Low urgency" };
-        Event { key: format!("pd:{}:open", self.id), kind: Kind::Incident, text: format!("{level}, {}", self.service_name), url: self.url.clone(), at: self.at, handled: false }
+        let (key, kind) = if self.mine { ("open", Kind::Incident) } else { ("follow", Kind::Alert) };
+        Event { key: format!("pd:{}:{key}", self.id), kind, text: format!("{level}, {}", self.service_name), url: self.url.clone(), at: self.at, handled: false }
     }
 }
 
-/// Read the names of colleagues now and then, so that the question about Done needs no wait.
-pub fn learn_people(store: &Store, api: &Api, now: i64) -> Result<()> {
-    if now - people(store)?.read_at > PEOPLE_AGE {
-        store.set_state("pagerduty_people", &serde_json::to_string(&People { read_at: now, all: api.people()? })?)?;
+/// Read the names of colleagues and services now and then, so that choosing one needs no wait.
+pub fn learn_names(store: &Store, api: &Api, now: i64) -> Result<()> {
+    for list in ["users", "services"] {
+        if now - names(store, list)?.read_at > NAMES_AGE {
+            store.set_state(&format!("pagerduty_{list}"), &serde_json::to_string(&Names { read_at: now, all: api.names(list)? })?)?;
+        }
     }
     Ok(())
 }
 
-fn people(store: &Store) -> Result<People> {
-    Ok(store.state("pagerduty_people")?.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default())
+fn names(store: &Store, list: &str) -> Result<Names> {
+    Ok(store.state(&format!("pagerduty_{list}"))?.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default())
+}
+
+/// All services of the account, by name.
+pub fn services(store: &Store) -> Result<Vec<(String, String)>> {
+    Ok(names(store, "services")?.all)
+}
+
+/// Services of which the user wants to see every incident.
+pub fn followed(store: &Store) -> Result<Vec<(String, String)>> {
+    Ok(store.state("pagerduty_follow")?.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default())
+}
+
+pub fn follow(store: &Store, id: &str, on: bool) -> Result<()> {
+    let mut all = followed(store)?;
+    all.retain(|s| s.0 != id);
+    if on {
+        all.extend(services(store)?.into_iter().find(|s| s.0 == id));
+        all.sort_by_key(|s| s.1.to_lowercase());
+    }
+    store.set_state("pagerduty_follow", &serde_json::to_string(&all)?)?;
+    store.set_state("pagerduty_now", "1")
 }
 
 /// Done resolves an incident or hands it to someone else.
@@ -223,14 +258,20 @@ impl Provider for Incidents {
             return Ok(None);
         }
         let mut choices = vec![Choice { id: "resolve", label: "Resolve", comment: Comment::Optional, pick: None }];
-        let people = people(store)?.all;
+        let people = names(store, "users")?.all;
         if !people.is_empty() {
             choices.push(Choice { id: "reassign", label: "Reassign", comment: Comment::Optional, pick: Some(("Person", people)) });
         }
+        // The safe choice comes first when the incident is someone else's.
+        let mine = store.state("pagerduty_mine")?.unwrap_or_default().split(',').any(|id| id == link.reference);
+        choices.insert(if mine { choices.len() } else { 0 }, Choice { id: "hide", label: "Only hide it here", comment: Comment::None, pick: None });
         Ok(Some(Form { title: "Finish this incident in PagerDuty".into(), choices }))
     }
 
     fn finish(&self, store: &Store, _: &Config, link: &Link, answer: &Answer) -> Result<()> {
+        if answer.choice == "hide" {
+            return Ok(());
+        }
         Api::open(store)?.context("PagerDuty is not connected; see Settings > Tools")?.finish(&link.reference, answer)
     }
 }
@@ -261,7 +302,9 @@ pub fn connect(store: &Store, key: &str) -> Result<()> {
         api.me = serde_json::from_value(answer["user"].clone()).context("unexpected answer from PagerDuty")?;
         secret::set(KEY, key)?;
         store.set_state("pagerduty_home", home)?;
-        store.set_state("pagerduty_people", "")?;
+        for list in ["users", "services"] {
+            store.set_state(&format!("pagerduty_{list}"), "")?;
+        }
         return store.set_state("pagerduty_me", &serde_json::to_string(&api.me)?);
     }
     Err(Refused.into())
@@ -269,7 +312,7 @@ pub fn connect(store: &Store, key: &str) -> Result<()> {
 
 pub fn disconnect(store: &Store) -> Result<()> {
     secret::remove(KEY)?;
-    for name in ["pagerduty_me", "pagerduty_home", "pagerduty_people"] {
+    for name in ["pagerduty_me", "pagerduty_home", "pagerduty_users", "pagerduty_services", "pagerduty_follow", "pagerduty_mine"] {
         store.set_state(name, "")?;
     }
     Ok(())
@@ -319,13 +362,42 @@ mod tests {
             (200, r#"{"more":true,"incidents":[{"id":"P1","title":"Disk full","html_url":"https://x/P1","urgency":"high","service":{"id":"S1","summary":"Shop"},"created_at":"2026-01-02T03:04:05Z"}]}"#),
             (200, r#"{"more":false,"incidents":[{"id":"P2"}]}"#),
         ]);
-        let got = api.incidents().unwrap();
+        let got = api.incidents(&[]).unwrap();
         assert_eq!(got.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["P1", "P2"]);
         assert_eq!(got[0].event().text, "High urgency, Shop");
         assert!(got[0].at > 1_700_000_000);
         let asked = work.join().unwrap();
         assert!(asked[0].starts_with("GET /incidents?date_range=all&") && asked[0].contains("user_ids%5B%5D=U1") && asked[0].contains("Authorization: Token token=K"));
         assert!(asked[1].contains("offset=100"));
+    }
+
+    #[test]
+    fn followed_services_add_what_is_not_mine() {
+        let (api, work) = api(vec![
+            (200, r#"{"incidents":[{"id":"P1"}]}"#),
+            (200, r#"{"incidents":[{"id":"P1"},{"id":"P2"}]}"#),
+        ]);
+        let got = api.incidents(&[("S1".into(), "Shop".into()), ("S2".into(), "Mail".into())]).unwrap();
+        assert_eq!(got.iter().map(|i| (i.id.as_str(), i.mine, i.event().kind)).collect::<Vec<_>>(), [("P1", true, Kind::Incident), ("P2", false, Kind::Alert)]);
+        let asked = work.join().unwrap();
+        assert!(asked[1].contains("&service_ids%5B%5D=S1&service_ids%5B%5D=S2") && !asked[1].contains("user_ids"));
+    }
+
+    #[test]
+    fn hiding_changes_nothing_in_pagerduty() {
+        let mut store = Store::in_memory().unwrap();
+        let link = |id: &str| Link { kind: LINK.into(), reference: id.into(), url: String::new() };
+        let config = Config::default();
+        for id in ["P1", "P2"] {
+            let i = incident(&json!({ "id": id, "title": "x" }), true).unwrap();
+            store.apply(&i.item(), false, &[i.event()], &[], false, 5).unwrap();
+        }
+        store.set_state("pagerduty_mine", "P1").unwrap();
+        let first = |id| Incidents.form(&store, &config, &link(id)).unwrap().unwrap().choices[0].id;
+        assert_eq!((first("P1"), first("P2")), ("resolve", "hide"));
+        // Not connected, so anything that needs PagerDuty would fail.
+        assert!(Incidents.finish(&store, &config, &link("P2"), &answer("hide", "", "")).is_ok());
+        assert!(Incidents.finish(&store, &config, &link("P2"), &answer("resolve", "", "")).is_err());
     }
 
     #[test]

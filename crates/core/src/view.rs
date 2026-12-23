@@ -37,7 +37,7 @@ pub fn category(task: &Task, events: &[StoredEvent]) -> Category {
     let over = task.status == Status::Done;
     if open(Kind::Mention) {
         Category::Reply
-    } else if events.iter().any(|e| e.kind == Kind::Incident)
+    } else if events.iter().any(|e| matches!(e.kind, Kind::Incident | Kind::Alert))
         || task.mine && !over && (open(Kind::BuildFailed) || open(Kind::Blocked) || open(Kind::ChangesRequested))
     {
         Category::Fix

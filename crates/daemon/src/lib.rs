@@ -160,7 +160,11 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
             Ok(store.tools()?.iter().any(|t| t.tool == tool && matches!(t.access, Access::Ok | Access::Failing | Access::Unknown) && t.enabled != Some(false)))
         };
         // Before Jira, which can take minutes.
-        if due && ready(&store, Tool::PagerDuty)? {
+        let asked = store.state("pagerduty_now")?.is_some_and(|s| !s.is_empty());
+        if asked {
+            store.set_state("pagerduty_now", "")?;
+        }
+        if (due || asked) && ready(&store, Tool::PagerDuty)? {
             store.set_activity("Reading PagerDuty", now)?;
             match sync::pagerduty(&mut store) {
                 Ok(Some(outcome)) => {
@@ -200,6 +204,11 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
         }
         if let Err(e) = timers(&store, &config, now) {
             eprintln!("timers: {e:#}");
+        }
+        // The user just chose another level.
+        if store.state("group_now")?.is_some_and(|s| !s.is_empty()) {
+            store.set_state("group_now", "")?;
+            next_groups = now;
         }
         if now >= next_groups && claude && groups::enabled(&store)? && groups::wanted(&store)? {
             next_groups = now + GROUPS_EVERY;
@@ -428,6 +437,7 @@ fn show_each(news: Vec<Fresh>, toast: bool) {
             Kind::ReviewRequested => "Your review is wanted",
             Kind::Assigned => "Assigned to you",
             Kind::Incident => "Incident assigned to you",
+            Kind::Alert => "Incident in a service you follow",
             Kind::BuildFailed => "Build failed on your PR",
             Kind::ChangesRequested => "Changes requested",
             Kind::Approved => "Approved",
@@ -458,6 +468,7 @@ fn counts(kinds: impl Iterator<Item = Kind>) -> String {
             Kind::ReviewRequested => "review request",
             Kind::Assigned => "assignment",
             Kind::Incident => "incident",
+            Kind::Alert => "followed incident",
             Kind::BuildFailed => "failed build",
             Kind::Blocked => "blocked merge",
             Kind::ChangesRequested => "change request",

@@ -3,7 +3,7 @@ use crate::boards::{self, Board, Stage};
 use crate::config::Config;
 use crate::derive;
 use crate::github::{GitHub, Item};
-use crate::model::Fresh;
+use crate::model::{Fresh, Kind};
 use crate::pagerduty;
 use crate::store::Store;
 use crate::tickets;
@@ -81,12 +81,22 @@ pub fn github(store: &mut Store, config: &Config) -> Result<Outcome> {
 pub fn pagerduty(store: &mut Store) -> Result<Option<Outcome>> {
     let now = crate::now();
     let Some(api) = pagerduty::Api::open(store)? else { return Ok(None) };
-    let found = api.incidents()?;
+    let services = pagerduty::followed(store)?;
+    let found = api.incidents(&services)?;
     let first = store.state("pagerduty_first_sync")?.is_none();
-    let fresh = take_incidents(store, &found, first, now)?;
+    let mine: Vec<&str> = found.iter().filter(|i| i.mine).map(|i| i.id.as_str()).collect();
+    store.set_state("pagerduty_mine", &mine.join(","))?;
+    // What comes and goes because the user chose other services is no news.
+    let choice = services.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(",");
+    let changed = store.state("pagerduty_read")?.unwrap_or_default() != choice;
+    let mut fresh = take_incidents(store, &found, first || changed, now)?;
+    if changed {
+        fresh.retain(|f| f.kind.needs_you());
+        store.set_state("pagerduty_read", &choice)?;
+    }
     // Only needed to reassign, so a problem here is no reason to stop.
-    if let Err(e) = pagerduty::learn_people(store, &api, now) {
-        eprintln!("PagerDuty: reading the names of colleagues: {e:#}");
+    if let Err(e) = pagerduty::learn_names(store, &api, now) {
+        eprintln!("PagerDuty: reading names: {e:#}");
     }
     if first {
         store.set_state("pagerduty_first_sync", &now.to_string())?;
@@ -98,7 +108,11 @@ fn take_incidents(store: &mut Store, found: &[pagerduty::Incident], first: bool,
     let mut fresh = vec![];
     for i in found {
         let item = i.item();
-        fresh.extend(store.apply(&item, false, &[i.event()], &[], first, now)?);
+        let known = store.item_version(&item.node_id)?.is_some();
+        let mut news = store.apply(&item, false, &[i.event()], &[], first, now)?;
+        // Handed to someone else, often by the user, while they still follow the service.
+        news.retain(|f| !(known && f.kind == Kind::Alert));
+        fresh.extend(news);
         if !i.service.is_empty() {
             let (name, summary) = pagerduty::group(&i.service_name);
             store.group_item(&item.node_id, &format!("pd:{}", i.service), &name, &summary)?;
@@ -296,8 +310,8 @@ mod tests {
     #[test]
     fn incidents_come_go_and_come_back() {
         use crate::groups::Proposal;
-        use crate::model::{Kind, Status};
-        let incident = |id: &str, service: &str| pagerduty::Incident { id: id.into(), title: format!("Alarm {id}"), url: "https://x".into(), urgent: true, service: service.into(), service_name: format!("Service {service}"), changed: String::new(), at: 5 };
+        use crate::model::Status;
+        let incident = |id: &str, service: &str| pagerduty::Incident { id: id.into(), title: format!("Alarm {id}"), url: "https://x".into(), urgent: true, mine: true, service: service.into(), service_name: format!("Service {service}"), changed: String::new(), at: 5 };
         let (a, b, c) = (incident("P1", "S1"), incident("P2", "S1"), incident("P3", "S2"));
         let mut s = Store::in_memory().unwrap();
         let fresh = take_incidents(&mut s, &[a.clone(), b.clone(), c.clone()], false, 10).unwrap();
@@ -320,6 +334,16 @@ mod tests {
         let fresh = take_incidents(&mut s, &[a, c], false, 14).unwrap();
         assert_eq!(fresh.iter().map(|f| (f.task_id, f.kind)).collect::<Vec<_>>(), [(1, Kind::Incident)]);
         assert_eq!(s.task(1).unwrap().status, Status::Todo);
+        // One in a followed service is a task that does not call for the user, until it is theirs.
+        let mut d = incident("P4", "S2");
+        d.mine = false;
+        let c = incident("P3", "S2");
+        let kinds = |fresh: Vec<Fresh>| fresh.iter().map(|f| f.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(take_incidents(&mut s, &[c.clone(), d.clone()], false, 15).unwrap()), [Kind::Alert, Kind::Closed]);
+        d.mine = true;
+        assert_eq!(kinds(take_incidents(&mut s, &[c.clone(), d.clone()], false, 16).unwrap()), [Kind::Incident]);
+        d.mine = false;
+        assert!(take_incidents(&mut s, &[c, d], false, 17).unwrap().is_empty());
     }
 
     #[test]

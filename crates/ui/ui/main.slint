@@ -33,6 +33,8 @@ export struct ToolRow {
 
 /// One way to finish a task, see done.rs.
 export struct DoneChoice { label: string, needs-comment: bool, takes-comment: bool, pick: string }
+export struct ServiceRow { id: string, name: string }
+export struct GroupedRow { name: string, service: string, on: bool }
 export struct PickRow { index: int, name: string }
 
 global Look {
@@ -314,6 +316,9 @@ component ToolCard inherits Rectangle {
     in-out property <string> client;
     in-out property <bool> unfolded;
     callback connect(string); callback disconnect;
+    in property <[ServiceRow]> followed; in property <[ServiceRow]> found; in property <int> services;
+    in-out property <string> query;
+    callback search(string); callback follow(string, bool);
     border-width: 1px; border-color: Look.track; border-radius: 6px; background: Look.raised;
     VerticalLayout {
         padding: 16px; spacing: 6px;
@@ -334,6 +339,23 @@ component ToolCard inherits Rectangle {
                 spacing: 8px; alignment: start;
                 Btn { label: root.t.waiting ? "Checking…" : "Connect"; primary: true; opacity: root.client != "" && !root.t.waiting ? 1 : 0.5; clicked => { if (root.client != "" && !root.t.waiting) { root.connect(root.client); } } }
                 Btn { label: "How to make a key"; clicked => { root.fix(); } }
+            }
+        }
+        if root.t.connected: VerticalLayout {
+            padding-top: 6px; spacing: 6px;
+            Text { text: "Also show every incident of"; font-size: 13px; font-weight: 600; color: Look.ink; }
+            for s in root.followed: HorizontalLayout {
+                spacing: 8px;
+                Text { horizontal-stretch: 1; text: s.name; font-size: 13px; color: Look.ink; vertical-alignment: center; overflow: elide; }
+                Btn { label: "Remove"; clicked => { root.follow(s.id, false); } }
+            }
+            if root.services == 0: Text { text: "Your services appear here after the next check."; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+            if root.services > 0: LineEdit { height: 40px; font-size: 13px; placeholder-text: "Search for a service to add"; text <=> root.query; edited(text) => { root.search(text); } }
+            for s in root.found: Focusable {
+                height: 34px; border-radius: 4px; label: "Add " + s.name;
+                background: self.hover ? Look.rule : transparent;
+                clicked => { root.query = ""; root.follow(s.id, true); }
+                Text { x: 12px; width: parent.width - 24px; text: s.name; font-size: 13px; color: Look.ink; overflow: elide; }
             }
         }
         if root.t.connected: HorizontalLayout { padding-top: 6px; alignment: start; Btn { label: "Disconnect"; clicked => { root.disconnect(); } } }
@@ -525,6 +547,18 @@ export component Main inherits Window {
     callback set-ai-notes(bool);
     in property <bool> ai-groups;
     callback set-ai-groups(bool);
+    in property <[string]> level-choices;
+    in property <int> level;
+    in property <int> level-long;
+    callback pick-level(bool, int);
+    in property <[GroupedRow]> grouped;
+    callback set-grouped(string, bool);
+    in property <[ServiceRow]> pd-followed;
+    in property <[ServiceRow]> pd-found;
+    in property <int> pd-services;
+    in-out property <string> pd-query;
+    callback pd-search(string);
+    callback pd-follow(string, bool);
     in property <string> version;
     in property <[string]> inbox-choices;
     in property <int> inbox;
@@ -615,9 +649,36 @@ export component Main inherits Window {
                             title: "Start at login"; text: "Keeps watching in the background and shows the bell.";
                             on: root.autostart; changed-to(on) => { root.set-autostart(on); }
                         }
-                        if root.section == 1: SwitchCard {
-                            title: "Group related tasks"; text: "Claude puts tasks that belong together in one row. Titles of open tasks are sent to it.";
-                            on: root.ai-groups; changed-to(on) => { root.set-ai-groups(on); }
+                        if root.section == 1: Rectangle {
+                            background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
+                            VerticalLayout {
+                                padding: 16px; spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; spacing: 6px;
+                                        Text { text: "Group related tasks"; font-size: 15px; font-weight: 600; color: Look.ink; }
+                                        Text { text: "Claude puts tasks that belong together in one row. Titles of open tasks are sent to it."; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+                                    }
+                                    Switch { checked: root.ai-groups; accessible-label: "Group related tasks"; toggled => { root.set-ai-groups(self.checked); } }
+                                }
+                                if root.ai-groups: HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { horizontal-stretch: 1; text: "Normally"; font-size: 13px; color: Look.ink; vertical-alignment: center; }
+                                    for c[i] in root.level-choices: Btn { label: c; primary: i == root.level; clicked => { root.pick-level(false, i); } }
+                                }
+                                if root.ai-groups: HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { horizontal-stretch: 1; text: "When the list no longer fits"; font-size: 13px; color: Look.ink; vertical-alignment: center; }
+                                    for c[i] in root.level-choices: Btn { label: c; primary: i == root.level-long; clicked => { root.pick-level(true, i); } }
+                                }
+                                for g in root.ai-groups ? root.grouped : []: HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { horizontal-stretch: 1; text: "From " + g.service; font-size: 13px; color: Look.ink; vertical-alignment: center; }
+                                    Btn { label: "As above"; primary: g.on; clicked => { root.set-grouped(g.name, true); } }
+                                    Btn { label: "Never"; primary: !g.on; clicked => { root.set-grouped(g.name, false); } }
+                                }
+                            }
                         }
                         if root.section == 1: Rectangle {
                             background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
@@ -668,7 +729,7 @@ export component Main inherits Window {
                             font-size: 13px; color: Look.soft; wrap: word-wrap;
                         }
                         for b in root.section == 2 ? root.boards : []: BoardCard { b: b; stages: root.stages; pick(status, i) => { root.set-stage(b.project, status, i); } }
-                        for t in root.section == 0 ? root.tools : []: ToolCard { t: t; fix => { root.fix-tool(t.name); } enable(on) => { root.enable-tool(t.name, on); } client <=> root.pd-client; unfolded <=> root.pd-unfolded; connect(id) => { root.pd-connect(id); } disconnect => { root.pd-disconnect(); } }
+                        for t in root.section == 0 ? root.tools : []: ToolCard { t: t; fix => { root.fix-tool(t.name); } enable(on) => { root.enable-tool(t.name, on); } client <=> root.pd-client; unfolded <=> root.pd-unfolded; connect(id) => { root.pd-connect(id); } disconnect => { root.pd-disconnect(); } followed: root.pd-followed; found: root.pd-found; services: root.pd-services; query <=> root.pd-query; search(text) => { root.pd-search(text); } follow(id, on) => { root.pd-follow(id, on); } }
                         if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
                         if root.first-run: HorizontalLayout { alignment: start; Btn { label: root.ready ? "Go to my tasks" : "Skip for now"; primary: root.ready; clicked => { root.show-setup(false); } } }
                     }

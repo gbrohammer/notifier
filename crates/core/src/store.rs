@@ -886,12 +886,6 @@ impl Store {
         Ok(())
     }
 
-    /// Groups that a service decides, not Claude.
-    pub fn fixed_groups(&self) -> Result<Vec<i64>> {
-        let mut q = self.db.prepare("SELECT CAST(value AS INTEGER) FROM sync_state WHERE name LIKE 'group:%'")?;
-        Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
-    }
-
     /// Put the task of an item in a group that belongs to a service, such as `pd:P123`.
     pub fn group_item(&mut self, node_id: &str, key: &str, name: &str, summary: &str) -> Result<()> {
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

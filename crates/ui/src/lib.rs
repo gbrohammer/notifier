@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use notifier_core::model::{Category, Kind, Status, Task};
 use notifier_core::boards::Stage;
+use notifier_core::groups::Level;
 use notifier_core::inbox::Inbox;
 use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
@@ -54,6 +55,24 @@ fn finish(s: &mut State, id: i64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Services that the user follows, and the first others whose name contains the text.
+fn show_services(ui: &Main, store: &Store, text: &str) {
+    let row = |s: &(String, String)| ServiceRow { id: s.0.as_str().into(), name: s.1.as_str().into() };
+    let (all, followed) = (pagerduty::services(store).unwrap_or_default(), pagerduty::followed(store).unwrap_or_default());
+    let text = text.trim().to_lowercase();
+    let found = all.iter().filter(|s| !text.is_empty() && s.1.to_lowercase().contains(&text) && !followed.iter().any(|f| f.0 == s.0));
+    update_model(&ui.get_pd_found(), found.take(5).map(row).collect(), |m| ui.set_pd_found(m));
+    update_model(&ui.get_pd_followed(), followed.iter().map(row).collect(), |m| ui.set_pd_followed(m));
+    ui.set_pd_services(all.len() as i32);
+}
+
+/// Replace a list only when it changed, so that nothing on screen loses its place.
+fn update_model<T: Clone + PartialEq + 'static>(old: &ModelRc<T>, new: Vec<T>, set: impl FnOnce(ModelRc<T>)) {
+    if !old.iter().eq(new.iter().cloned()) {
+        set(model(new));
+    }
 }
 
 /// The first people, or whatever there is to pick, whose name contains the text.
@@ -378,6 +397,32 @@ pub fn run(args: &[String]) -> Result<()> {
     });
     let r = run.clone();
     ui.on_set_ai_notes(move |on| r(&|s| s.store.set_state("ai_notes", if on { "on" } else { "off" })));
+    ui.set_level_choices(model(Level::ALL.iter().map(|l| l.2.into()).collect()));
+    let pick = run.clone();
+    ui.on_pick_level(move |long, i| {
+        pick(&|s| match Level::ALL.get(i as usize) {
+            Some(l) => {
+                s.store.set_state(if long { "groups_long" } else { "groups_level" }, l.1)?;
+                s.store.set_state("group_now", "1")
+            }
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
+    ui.on_set_grouped(move |name, on| {
+        r(&|s| match Tool::parse(&name) {
+            Some(tool) => groups::leave_out(&s.store, tool, !on),
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
+    ui.on_pd_follow(move |id, on| r(&|s| pagerduty::follow(&s.store, &id, on)));
+    let (weak, st) = (ui.as_weak(), state.clone());
+    ui.on_pd_search(move |text| {
+        if let Some(ui) = weak.upgrade() {
+            show_services(&ui, &st.borrow().store, &text);
+        }
+    });
     let r = run.clone();
     ui.on_set_ai_groups(move |on| r(&|s| s.store.set_state("ai_groups", if on { "on" } else { "off" })));
     let r = run.clone();
@@ -684,6 +729,16 @@ fn place(ui: &Main, window: &winit::window::Window, store: &Store) {
     if ui.window().position() != PhysicalPosition::new(x, y) {
         ui.window().set_position(PhysicalPosition::new(x, y));
     }
+    if !ui.get_setup() {
+        // Without the top and bottom of the window, and with rows of one line.
+        let room = ((f64::from(height) / scale - 190.0) / 66.0).max(0.0) as usize;
+        let known = store.state("list_room").ok().flatten();
+        if known.as_deref() != Some(&room.to_string())
+            && let Err(e) = store.set_state("list_room", &room.to_string())
+        {
+            eprintln!("{e:#}");
+        }
+    }
     if let Err(e) = store.set_state(place_key(ui), &format!("{x} {y} {width} {height}")) {
         eprintln!("{e:#}");
     }
@@ -697,6 +752,15 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     ui.set_interval(INTERVALS.iter().position(|i| i.0 * 60 == every).map_or(-1, |i| i as i32));
     let inbox = Inbox::wanted(&s.store).unwrap_or(Inbox::Read);
     ui.set_inbox(Inbox::ALL.iter().position(|c| c.0 == inbox).map_or(-1, |i| i as i32));
+    let at = |long| groups::chosen(&s.store, long).ok().and_then(|l| Level::ALL.iter().position(|x| x.0 == l)).map_or(-1, |i| i as i32);
+    ui.set_level(at(false));
+    ui.set_level_long(at(true));
+    let never = groups::left_out(&s.store).unwrap_or_default();
+    let used = s.store.tools().unwrap_or_default();
+    let sources = groups::SOURCES.iter().filter(|t| used.iter().any(|u| u.tool == **t && u.access != Access::Missing && u.enabled != Some(false)));
+    let sources = sources.map(|t| GroupedRow { name: t.name().into(), service: t.service().into(), on: !never.contains(t) }).collect();
+    update_model(&ui.get_grouped(), sources, |m| ui.set_grouped(m));
+    show_services(ui, &s.store, &ui.get_pd_query());
     let last = s.store.state("github_last_sync").ok().flatten().and_then(|t| t.parse().ok());
     ui.set_last_check(last.map(|t| format!("Last checked {}.", when::show(t))).unwrap_or_default().into());
     ui.set_ai_intake(intake::enabled(&s.store).unwrap_or(false));
@@ -766,6 +830,7 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
     };
     let mut out = vec![];
     let mut group_of = vec![];
+    let never = groups::left_out(&s.store)?;
     let mut last = None;
     let claude = s.store.tools()?.iter().any(|t| t.tool == Tool::Claude && t.access == Access::Ok && t.enabled != Some(false));
     let ai = claude && intake::enabled(&s.store)?;
@@ -789,8 +854,8 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
         // The open question has its own place.
         let end = talk.len() - usize::from(open_question.is_some() && talk.last().is_some_and(|l| l.kind == "question"));
         let talk = talk[..end].iter().map(|l| TalkRow { you: l.kind != "question", text: l.text.as_str().into() }).collect();
-        group_of.push(t.group_id);
         let links = s.store.links(t.id)?;
+        group_of.push(t.group_id.filter(|_| groups::source(&links).is_none_or(|l| !never.contains(&l))));
         out.push(TaskRow {
             id: t.id as i32,
             title: t.title.as_str().into(),
@@ -820,12 +885,7 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
     }
     let footer = if s.away { "Back to open tasks".into() } else { format!("Show snoozed ({snoozed}) and done ({done})") };
     let headline = if s.away { "Snoozed and done".into() } else { view::headline(needs) };
-    // Those of a service stay when Claude does not group.
-    if !groups::enabled(&s.store)? {
-        let fixed = s.store.fixed_groups()?;
-        group_of.iter_mut().for_each(|g| *g = g.filter(|g| fixed.contains(g)));
-    }
-    let out = if s.away { out } else { grouped(s, out, &group_of)? };
+    let out = if s.away || !groups::enabled(&s.store)? { out } else { grouped(s, out, &group_of)? };
     Ok((headline, footer, out))
 }
 
