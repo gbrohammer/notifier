@@ -8,6 +8,7 @@ Each version needs a section here. The pipeline shows it on the GitHub release, 
 - Claude groups more when the list no longer fits in the window. Choose how much under Settings > General, and which connections are never grouped.
 - PagerDuty: the incidents assigned to you appear as tasks, grouped by service. Connect it with your own API key under Settings > Tools.
 - PagerDuty can also show every incident of services that you choose.
+- Long titles no longer run out of the window: a row shows two lines, and the whole title once it is open.
 - Changing something under Settings > Tools starts a check when you leave the settings.
 - Done on an incident asks for a comment and then resolves it, or reassigns it to someone else.
 

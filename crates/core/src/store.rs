@@ -315,6 +315,12 @@ impl Store {
             return Ok(vec![]);
         };
         add_link(&tx, task_id, link_kind, &item.key, &item.url)?;
+        // Titles used to be saved in a shorter form.
+        let short = worded(&excerpt(&item.title), item, mine, events);
+        let full = title_for(item, mine, events);
+        if short != full {
+            tx.execute("UPDATE tasks SET title = ?2 WHERE id = ?1 AND title = ?3", params![task_id, full, short])?;
+        }
         tx.execute(
             "UPDATE tasks SET mine = ?2, ready = ?3 WHERE id = ?1 AND (mine <> ?2 OR ready <> ?3)",
             params![task_id, mine, mine && item.ready],
@@ -1038,17 +1044,20 @@ fn set_status(tx: &Transaction, id: i64, status: Status, by_user: bool, now: i64
 }
 
 fn title_for(item: &Item, mine: bool, events: &[Event]) -> String {
+    worded(&crate::ai::clean(&item.title, 300), item, mine, events)
+}
+
+fn worded(title: &str, item: &Item, mine: bool, events: &[Event]) -> String {
     let mine = mine || item.keep;
     let has = |k| events.iter().any(|e| e.kind == k && !e.handled);
-    let title = excerpt(&item.title);
     if mine {
-        title
+        title.into()
     } else if has(Kind::ReviewRequested) {
         format!("Review “{title}”")
     } else if has(Kind::Mention) {
         format!("Reply on “{title}”")
     } else {
-        title
+        title.into()
     }
 }
 
@@ -1219,6 +1228,22 @@ mod tests {
         let s = Store::setup(db).unwrap();
         assert_eq!(s.tasks().unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [2]);
         assert_eq!(s.events(2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn titles_are_kept_whole_and_old_short_ones_are_completed() {
+        let mut s = Store::in_memory().unwrap();
+        let long = "word ".repeat(40).trim().to_string();
+        let i = Item { title: long.clone(), keep: true, ..item(1) };
+        s.apply(&i, false, &[], &[], false, NOW).unwrap();
+        assert_eq!(s.task(1).unwrap().title, long);
+        let name = |s: &Store, t: &str| s.db.execute("UPDATE tasks SET title = ?1", [t]).unwrap();
+        name(&s, &excerpt(&long));
+        s.apply(&i, false, &[], &[], false, NOW).unwrap();
+        assert_eq!(s.task(1).unwrap().title, long);
+        name(&s, "My own words");
+        s.apply(&i, false, &[], &[], false, NOW).unwrap();
+        assert_eq!(s.task(1).unwrap().title, "My own words");
     }
 
     #[test]

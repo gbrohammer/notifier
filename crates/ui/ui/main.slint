@@ -149,7 +149,7 @@ component Event inherits Focusable {
     HorizontalLayout {
         spacing: 10px; padding-top: 7px; padding-bottom: 7px;
         Text { width: 66px; text: root.data.kind; font-size: 13px; font-weight: 600; color: root.data.tone == 1 ? Look.red : root.data.tone == 2 ? Look.blue : Look.soft; }
-        Text { horizontal-stretch: 1; text: root.data.text; font-size: 13px; font-weight: root.data.new ? 600 : 400; color: Look.ink; wrap: word-wrap; }
+        Text { horizontal-stretch: 1; text: root.data.text; font-size: 13px; font-weight: root.data.new ? 600 : 400; color: Look.ink; wrap: word-wrap; min-width: 0px; }
         Text { text: root.data.when; font-size: 13px; color: Look.soft; }
     }
 }
@@ -175,8 +175,8 @@ component BoardCard inherits Rectangle {
     background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
     VerticalLayout {
         padding: 16px; spacing: 4px;
-        Text { text: root.b.name + " (" + root.b.project + ")"; font-size: 15px; font-weight: 600; color: Look.ink; wrap: word-wrap; }
-        Text { text: root.b.sprint; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+        Text { text: root.b.name + " (" + root.b.project + ")"; font-size: 15px; font-weight: 600; color: Look.ink; wrap: word-wrap; min-width: 0px; }
+        Text { text: root.b.sprint; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
         Rectangle { height: 6px; }
         for s in root.b.statuses: HorizontalLayout {
             spacing: 10px;
@@ -232,8 +232,9 @@ component Task inherits Rectangle {
                 VerticalLayout { alignment: center; CategoryButton { category: root.t.category; fixed: root.t.group; pressed => { root.toggle(); } choices: root.categories; picked(i) => { root.categorise(i); } } }
                 VerticalLayout {
                     horizontal-stretch: 1; spacing: 3px; alignment: center;
-                    Text { text: root.t.title; font-size: 15px; font-weight: 600; color: Look.ink; wrap: word-wrap; }
-                    if (root.t.group || root.t.away || !root.t.open) && root.t.line != "": Text { text: root.t.line; font-size: 13px; color: Look.soft; wrap: root.t.group || root.t.away ? word-wrap : no-wrap; overflow: root.t.group || root.t.away ? clip : elide; }
+                    // Two lines at most, and all of it once the row is open.
+                    Text { text: root.t.title; font-size: 15px; font-weight: 600; color: Look.ink; wrap: word-wrap; min-width: 0px; overflow: elide; height: root.t.open ? self.preferred-height : min(self.preferred-height, 40px); }
+                    if (root.t.group || root.t.away || !root.t.open) && root.t.line != "": Text { text: root.t.line; font-size: 13px; color: Look.soft; wrap: root.t.group || root.t.away ? word-wrap : no-wrap; overflow: root.t.group || root.t.away ? clip : elide; min-width: 0px; }
                 }
                 if root.t.progress >= 0: VerticalLayout {
                     alignment: center;
@@ -261,16 +262,16 @@ component Task inherits Rectangle {
             padding-left: root.t.child ? 76px : 56px; padding-right: 20px; padding-bottom: 18px; spacing: 14px;
             HorizontalLayout {
                 spacing: 12px;
-                Text { horizontal-stretch: 1; text: root.t.status; font-size: 13px; color: Look.soft; wrap: word-wrap; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: root.t.status; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; vertical-alignment: center; }
                 if root.t.child: Btn { label: "Ungroup"; clicked => { root.act("leave"); } }
             }
             if root.t.said != "" || root.t.talk.length > 0: VerticalLayout {
                 spacing: 6px;
-                if root.t.said != "": Text { text: "“" + root.t.said + "”"; font-size: 13px; color: Look.ink; wrap: word-wrap; }
-                for l in root.t.talk: Text { text: (l.you ? "You: " : "Claude: ") + l.text; font-size: 13px; color: l.you ? Look.ink : Look.soft; wrap: word-wrap; }
+                if root.t.said != "": Text { text: "“" + root.t.said + "”"; font-size: 13px; color: Look.ink; wrap: word-wrap; min-width: 0px; }
+                for l in root.t.talk: Text { text: (l.you ? "You: " : "Claude: ") + l.text; font-size: 13px; color: l.you ? Look.ink : Look.soft; wrap: word-wrap; min-width: 0px; }
             }
             if root.t.looking: Text { text: "Claude is looking into it…"; font-size: 13px; color: Look.soft; }
-            if root.t.question != "": Text { text: root.t.question; font-size: 14px; font-weight: 600; color: Look.blue; wrap: word-wrap; }
+            if root.t.question != "": Text { text: root.t.question; font-size: 14px; font-weight: 600; color: Look.blue; wrap: word-wrap; min-width: 0px; }
             if !root.t.done: HorizontalLayout {
                 spacing: 8px;
                 LineEdit {
@@ -328,12 +329,12 @@ component ToolCard inherits Rectangle {
             Text { text: root.t.status; font-size: 13px; font-weight: 600; color: root.t.tone == 0 ? Look.green : root.t.tone == 1 ? Look.red : Look.soft; vertical-alignment: center; }
             if root.t.found: Switch { checked: root.t.enabled; accessible-label: "Use " + root.t.service; toggled => { root.enable(self.checked); } }
         }
-        Text { text: root.t.purpose; font-size: 13px; color: Look.soft; wrap: word-wrap; }
-        if root.t.problem != "": Text { text: root.t.problem; font-size: 13px; color: Look.ink; wrap: word-wrap; }
+        Text { text: root.t.purpose; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
+        if root.t.problem != "": Text { text: root.t.problem; font-size: 13px; color: Look.ink; wrap: word-wrap; min-width: 0px; }
         if root.t.steps != "" && !root.t.connected && !root.unfolded: HorizontalLayout { padding-top: 6px; alignment: start; Btn { label: "Set up"; clicked => { root.unfolded = true; } } }
         if root.t.steps != "" && !root.t.connected && root.unfolded: VerticalLayout {
             padding-top: 6px; spacing: 10px;
-            Text { text: root.t.steps; font-size: 13px; color: Look.ink; wrap: word-wrap; }
+            Text { text: root.t.steps; font-size: 13px; color: Look.ink; wrap: word-wrap; min-width: 0px; }
             LineEdit { height: 40px; font-size: 13px; placeholder-text: "API key"; input-type: password; text <=> root.client; accepted => { root.connect(root.client); } }
             HorizontalLayout {
                 spacing: 8px; alignment: start;
@@ -344,7 +345,7 @@ component ToolCard inherits Rectangle {
         if root.t.connected: VerticalLayout {
             padding-top: 6px; spacing: 6px;
             Text { text: "Also show every incident of"; font-size: 13px; font-weight: 600; color: Look.ink; }
-            if root.services == 0: Text { text: "Your services appear here after the next check."; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+            if root.services == 0: Text { text: "Your services appear here after the next check."; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
             if root.services > 0: Focusable {
                 height: 40px; border-radius: 5px; background: Look.ground; border-width: 1px; border-color: Look.track;
                 label: "Services: " + root.followed;
@@ -433,8 +434,8 @@ component DoneDialog inherits Rectangle {
         background: Look.ground; border-width: 1px; border-color: Look.track; border-radius: 8px;
         box := VerticalLayout {
             padding: 20px; spacing: 12px;
-            Text { text: root.title; font-size: 18px; font-weight: 700; color: Look.ink; wrap: word-wrap; }
-            Text { text: root.task; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+            Text { text: root.title; font-size: 18px; font-weight: 700; color: Look.ink; wrap: word-wrap; min-width: 0px; }
+            Text { text: root.task; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
             if root.choices.length > 1: HorizontalLayout {
                 spacing: 6px; alignment: start;
                 for c[i] in root.choices: Btn { label: c.label; primary: i == root.chosen; clicked => { root.chosen = i; root.picked = -1; root.search(i, ""); } }
@@ -464,9 +465,9 @@ component DoneDialog inherits Rectangle {
             VerticalLayout {
                 visible: root.now.takes-comment; spacing: 6px;
                 Text { text: root.now.needs-comment ? "Comment" : "Comment (optional)"; font-size: 13px; font-weight: 600; color: Look.ink; }
-                comment := TextEdit { height: 96px; font-size: 13px; wrap: word-wrap; enabled: !root.busy; }
+                comment := TextEdit { height: 96px; font-size: 13px; wrap: word-wrap; min-width: 0px; enabled: !root.busy; }
             }
-            if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
+            if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; min-width: 0px; }
             HorizontalLayout {
                 spacing: 8px; alignment: end;
                 Btn { label: "Cancel"; clicked => { root.cancel(); } }
@@ -502,7 +503,7 @@ component SwitchCard inherits Rectangle {
         VerticalLayout {
             horizontal-stretch: 1; spacing: 6px;
             Text { text: root.title; font-size: 15px; font-weight: 600; color: Look.ink; }
-            Text { text: root.text; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+            Text { text: root.text; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
         }
         Switch { checked: root.on; accessible-label: root.title; toggled => { root.changed-to(self.checked); } }
     }
@@ -659,7 +660,7 @@ export component Main inherits Window {
                     if root.section == 0: Text {
                         text: root.first-run ? "Set up what Notifier reads from. Tools already on this computer are switched on. This page updates by itself."
                             : "Notifier uses the tools you are signed in to. One that is switched off is not checked and never asks for anything.";
-                        font-size: 13px; color: Look.soft; wrap: word-wrap;
+                        font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px;
                     }
                 }
                 ScrollView {
@@ -680,7 +681,7 @@ export component Main inherits Window {
                                     VerticalLayout {
                                         horizontal-stretch: 1; spacing: 6px;
                                         Text { text: "Group related tasks"; font-size: 15px; font-weight: 600; color: Look.ink; }
-                                        Text { text: "Claude puts tasks that belong together in one row. Titles of open tasks are sent to it."; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+                                        Text { text: "Claude puts tasks that belong together in one row. Titles of open tasks are sent to it."; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
                                     }
                                     Switch { checked: root.ai-groups; accessible-label: "Group related tasks"; toggled => { root.set-ai-groups(self.checked); } }
                                 }
@@ -707,7 +708,7 @@ export component Main inherits Window {
                             VerticalLayout {
                                 padding: 16px; spacing: 10px;
                                 Text { text: "Check for updates of your work"; font-size: 15px; font-weight: 600; color: Look.ink; }
-                                Text { text: "How often Notifier looks for mentions, reviews and builds. " + root.last-check; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+                                Text { text: "How often Notifier looks for mentions, reviews and builds. " + root.last-check; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
                                 HorizontalLayout {
                                     spacing: 6px; alignment: start;
                                     for c[i] in root.interval-choices: Btn { label: c; primary: i == root.interval; clicked => { root.pick-interval(i); } }
@@ -720,7 +721,7 @@ export component Main inherits Window {
                             VerticalLayout {
                                 padding: 16px; spacing: 10px;
                                 Text { text: "When you mark a task as done"; font-size: 15px; font-weight: 600; color: Look.ink; }
-                                Text { text: "What happens to its notification in your GitHub inbox. New activity can bring it back."; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+                                Text { text: "What happens to its notification in your GitHub inbox. New activity can bring it back."; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
                                 HorizontalLayout {
                                     spacing: 6px; alignment: start;
                                     for c[i] in root.inbox-choices: Btn { label: c; primary: i == root.inbox; clicked => { root.pick-inbox(i); } }
@@ -741,18 +742,18 @@ export component Main inherits Window {
                         }
                         if root.section == 1: HorizontalLayout {
                             padding-top: 4px; spacing: 12px;
-                            Text { horizontal-stretch: 1; text: "Version " + root.version + (root.update-status != "" ? "\n" + root.update-status : ""); font-size: 13px; color: Look.soft; wrap: word-wrap; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: "Version " + root.version + (root.update-status != "" ? "\n" + root.update-status : ""); font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; vertical-alignment: center; }
                             VerticalLayout { alignment: center; Btn { label: "What's new"; clicked => { root.whats-new(); } } }
                             if root.can-update: VerticalLayout { alignment: center; Btn { label: "Check for updates"; clicked => { root.check-update(); } } }
                         }
                         if root.section == 1: HorizontalLayout { padding-top: 12px; alignment: start; AboutSlint { width: 120px; height: 90px; } }
                         if root.section == 2: Text {
                             text: root.boards.length > 0 ? "Found through your tickets. Claude read what each status means; click one to correct it." : "Your Jira boards appear here after the first check. Sign in to Jira under Tools.";
-                            font-size: 13px; color: Look.soft; wrap: word-wrap;
+                            font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px;
                         }
                         for b in root.section == 2 ? root.boards : []: BoardCard { b: b; stages: root.stages; pick(status, i) => { root.set-stage(b.project, status, i); } }
                         for t in root.section == 0 ? root.tools : []: ToolCard { t: t; fix => { root.fix-tool(t.name); } enable(on) => { root.enable-tool(t.name, on); } client <=> root.pd-client; unfolded <=> root.pd-unfolded; connect(id) => { root.pd-connect(id); } disconnect => { root.pd-disconnect(); } followed: root.pd-followed; listed <=> root.pd-listed; found: root.pd-found; services: root.pd-services; query <=> root.pd-query; search(text) => { root.pd-search(text); } follow(id, on) => { root.pd-follow(id, on); } }
-                        if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
+                        if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; min-width: 0px; }
                         if root.first-run: HorizontalLayout { alignment: start; Btn { label: root.ready ? "Go to my tasks" : "Skip for now"; primary: root.ready; clicked => { root.show-setup(false); } } }
                     }
                 }
@@ -771,7 +772,7 @@ export component Main inherits Window {
                     height: 44px; font-size: 14px; placeholder-text: "Add a task";
                     accepted(text) => { root.add(text); self.text = ""; }
                 }
-                if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
+                if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; min-width: 0px; }
             }
             Working { on: root.activity != ""; }
             ScrollView {
