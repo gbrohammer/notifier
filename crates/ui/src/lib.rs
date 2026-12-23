@@ -57,21 +57,29 @@ fn finish(s: &mut State, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Services that the user follows, and the first others whose name contains the text.
+/// All services whose name contains the text, with those that the user follows ticked.
 fn show_services(ui: &Main, store: &Store, text: &str) {
-    let row = |s: &(String, String)| ServiceRow { id: s.0.as_str().into(), name: s.1.as_str().into() };
-    let (all, followed) = (pagerduty::services(store).unwrap_or_default(), pagerduty::followed(store).unwrap_or_default());
-    let text = text.trim().to_lowercase();
-    let found = all.iter().filter(|s| !text.is_empty() && s.1.to_lowercase().contains(&text) && !followed.iter().any(|f| f.0 == s.0));
-    update_model(&ui.get_pd_found(), found.take(5).map(row).collect(), |m| ui.set_pd_found(m));
-    update_model(&ui.get_pd_followed(), followed.iter().map(row).collect(), |m| ui.set_pd_followed(m));
+    let (mut all, followed) = (pagerduty::services(store).unwrap_or_default(), pagerduty::followed(store).unwrap_or_default());
+    // One that is gone from PagerDuty can still be unticked.
+    all.extend(followed.iter().filter(|f| !all.iter().any(|s| s.0 == f.0)).cloned().collect::<Vec<_>>());
     ui.set_pd_services(all.len() as i32);
+    let text = text.trim().to_lowercase();
+    let found = all.iter().filter(|s| s.1.to_lowercase().contains(&text));
+    let row = |s: &(String, String)| ServiceRow { id: s.0.as_str().into(), name: s.1.as_str().into(), on: followed.iter().any(|f| f.0 == s.0) };
+    update_model(&ui.get_pd_found(), found.map(row).collect(), |m| ui.set_pd_found(m));
+    let names: Vec<&str> = followed.iter().map(|f| f.1.as_str()).collect();
+    ui.set_pd_followed(if names.is_empty() { "No services".into() } else { names.join(", ").into() });
 }
 
-/// Replace a list only when it changed, so that nothing on screen loses its place.
+/// Change only the rows that differ, so that nothing on screen loses its place.
 fn update_model<T: Clone + PartialEq + 'static>(old: &ModelRc<T>, new: Vec<T>, set: impl FnOnce(ModelRc<T>)) {
-    if !old.iter().eq(new.iter().cloned()) {
-        set(model(new));
+    if old.row_count() != new.len() {
+        return set(model(new));
+    }
+    for (i, row) in new.into_iter().enumerate() {
+        if old.row_data(i).as_ref() != Some(&row) {
+            old.set_row_data(i, row);
+        }
     }
 }
 
@@ -295,7 +303,12 @@ pub fn run(args: &[String]) -> Result<()> {
         if on {
             check.start(&ui, true);
         }
-        r(&|s| s.store.set_state("onboarded", "1"));
+        r(&|s| {
+            if !on {
+                tools::settled(&s.store)?;
+            }
+            s.store.set_state("onboarded", "1")
+        });
     });
     let fixing: Rc<Cell<Option<std::time::Instant>>> = Rc::default();
     let (r, clicked) = (run.clone(), fixing.clone());
@@ -347,7 +360,10 @@ pub fn run(args: &[String]) -> Result<()> {
     let r = run.clone();
     ui.on_enable_tool(move |name, on| {
         r(&|s| match Tool::parse(&name) {
-            Some(tool) => s.store.enable_tool(tool, on, now()),
+            Some(tool) => {
+                s.store.enable_tool(tool, on, now())?;
+                if on { tools::changed(&s.store, Some(tool)) } else { Ok(()) }
+            }
             None => Ok(()),
         })
     });
@@ -530,7 +546,8 @@ pub fn run(args: &[String]) -> Result<()> {
     })
     .context("placing the window")?;
     slint::run_event_loop()?;
-    Ok(())
+    // Closed from the settings.
+    tools::settled(&Store::open_default()?)
 }
 
 /// Asks the tools for their state in the background.

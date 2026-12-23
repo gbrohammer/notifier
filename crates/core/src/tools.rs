@@ -1,5 +1,6 @@
 //! The command-line tools this app relies on, and whether they are signed in.
 
+use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use std::io::{ErrorKind, Read, Write};
 use std::process::{Command, Output, Stdio};
@@ -12,6 +13,25 @@ pub enum Tool {
     Claude,
     /// Not a program: a service on the web.
     PagerDuty,
+}
+
+/// The user changed a setting that makes the tasks on screen out of date. The check starts when
+/// they leave the settings, so that several changes need only one.
+pub fn changed(store: &Store, only: Option<Tool>) -> Result<()> {
+    let all = store.state("tools_changed")?.is_some_and(|s| s == "all");
+    let what = if only == Some(Tool::PagerDuty) && !all { "pagerduty" } else { "all" };
+    store.set_state("tools_changed", what)
+}
+
+/// The settings are left: ask for a check when something changed.
+pub fn settled(store: &Store) -> Result<()> {
+    let name = match store.state("tools_changed")?.as_deref() {
+        Some("pagerduty") => "pagerduty_now",
+        Some("all") => "sync_now",
+        _ => return Ok(()),
+    };
+    store.set_state("tools_changed", "")?;
+    store.set_state(name, "1")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +352,22 @@ fn read(pipe: &mut impl Read) -> Vec<u8> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_start_one_check_when_the_settings_are_left() {
+        let s = Store::in_memory().unwrap();
+        let asked = |name| s.state(name).unwrap().is_some_and(|v| v == "1");
+        settled(&s).unwrap();
+        assert!(!asked("sync_now") && !asked("pagerduty_now"));
+        changed(&s, Some(Tool::PagerDuty)).unwrap();
+        assert!(!asked("pagerduty_now"));
+        settled(&s).unwrap();
+        assert!(asked("pagerduty_now") && !asked("sync_now"));
+        changed(&s, None).unwrap();
+        changed(&s, Some(Tool::PagerDuty)).unwrap();
+        settled(&s).unwrap();
+        assert!(asked("sync_now"));
+    }
 
     fn sh(script: &str) -> Command {
         let mut c = Command::new("sh");

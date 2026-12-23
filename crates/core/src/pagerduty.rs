@@ -7,7 +7,7 @@ use crate::github::Item;
 use crate::model::{Event, Kind, Link};
 use crate::store::Store;
 use crate::tools::{Access, Tool};
-use crate::{ai, secret, web};
+use crate::{ai, secret, tools, web};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -241,7 +241,7 @@ pub fn follow(store: &Store, id: &str, on: bool) -> Result<()> {
         all.sort_by_key(|s| s.1.to_lowercase());
     }
     store.set_state("pagerduty_follow", &serde_json::to_string(&all)?)?;
-    store.set_state("pagerduty_now", "1")
+    tools::changed(store, Some(Tool::PagerDuty))
 }
 
 /// Done resolves an incident or hands it to someone else.
