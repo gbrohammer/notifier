@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # By hand on main, to fill the cache.
+  workflow_dispatch:
 permissions:
   contents: read
 # Only a newer push to the same pull request stops a run. Runs on main fill the cache.
