@@ -1,0 +1,337 @@
+use crate::config::Config;
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::process::{Command, Stdio};
+
+const DETAILS_PER_CALL: usize = 20;
+
+const DETAIL_QUERY: &str = "
+query($ids: [ID!]!) { nodes(ids: $ids) {
+  __typename id
+  ... on Issue { number title url state body createdAt updatedAt
+    author { login __typename } repository { nameWithOwner }
+    assignees(first: 20) { nodes { login } }
+    comments(last: 30) { nodes { ...C } } }
+  ... on PullRequest { number title url state body createdAt updatedAt headRefName
+    author { login __typename } repository { nameWithOwner }
+    assignees(first: 20) { nodes { login } }
+    comments(last: 30) { nodes { ...C } }
+    reviewRequests(first: 30) { nodes { requestedReviewer { __typename ... on User { login } } } }
+    timelineItems(last: 100, itemTypes: [REVIEW_REQUESTED_EVENT]) { nodes {
+      ... on ReviewRequestedEvent { requestedReviewer { ... on User { login } } } } }
+    reviews(last: 30) { nodes { id url state body submittedAt author { login __typename }
+      comments(first: 20) { nodes { id url body createdAt author { login __typename } } } } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+      __typename
+      ... on CheckRun { name conclusion status detailsUrl }
+      ... on StatusContext { context state targetUrl } } } } } } } }
+} }
+fragment C on IssueComment { id url body createdAt author { login __typename } }";
+
+/// An open or tracked item, before its details are read.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub node_id: String,
+    pub updated_at: String,
+    /// Checks change without touching `updated_at`, so the user's own PRs are always read.
+    pub mine: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Comment {
+    pub id: String,
+    pub url: String,
+    pub body: String,
+    pub author: String,
+    pub is_bot: bool,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Review {
+    /// APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED or PENDING.
+    pub state: String,
+    pub comment: Comment,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Item {
+    pub node_id: String,
+    /// `owner/repo#12`
+    pub key: String,
+    pub number: i64,
+    pub is_pr: bool,
+    pub title: String,
+    pub url: String,
+    pub open: bool,
+    pub merged: bool,
+    pub body: String,
+    pub author: String,
+    pub author_is_bot: bool,
+    pub created_at: i64,
+    pub updated_at: String,
+    pub branch: String,
+    pub assignees: Vec<String>,
+    pub reviewers: Vec<String>,
+    pub team_review: bool,
+    /// Everyone ever asked by name, so the number does not shrink as reviews come in.
+    pub asked: Vec<String>,
+    /// Issue comments and review line comments.
+    pub comments: Vec<Comment>,
+    pub reviews: Vec<Review>,
+    /// Name and link of each failing check.
+    pub failing: Vec<(String, String)>,
+}
+
+pub struct GitHub<'a> {
+    pub config: &'a Config,
+}
+
+impl GitHub<'_> {
+    fn call(&self, args: &[&str], input: Option<&Value>) -> Result<Value> {
+        let mut child = Command::new(&self.config.gh)
+            .arg("api")
+            .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("could not run \"{}\"; is the GitHub CLI installed?", self.config.gh))?;
+        if let (Some(v), Some(mut pipe)) = (input, child.stdin.take()) {
+            serde_json::to_writer(&mut pipe, v)?;
+        }
+        let out = child.wait_with_output()?;
+        // GraphQL can fail for one organisation and still answer for the rest. gh then exits
+        // with an error, but the usable data is on stdout.
+        if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
+            && (out.status.success() || v["data"].is_object())
+        {
+            return Ok(v);
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("gh: {}", err.lines().next().unwrap_or("no answer").trim())
+    }
+
+    fn graphql(&self, query: &str, vars: Value) -> Result<Value> {
+        let body = json!({ "query": query, "variables": vars });
+        let mut v = self.call(&["graphql", "--input", "-"], Some(&body))?;
+        let data = v["data"].take();
+        if !data.is_object() {
+            bail!("GitHub: {}", v["errors"][0]["message"].as_str().unwrap_or("empty answer"));
+        }
+        Ok(data)
+    }
+
+    /// Everything that may involve the user, and their login.
+    pub fn discover(&self, since: &str) -> Result<(String, Vec<Found>)> {
+        let review = if self.config.team_reviews { "review-requested" } else { "user-review-requested" };
+        let data = self.graphql(
+            "query($rev: String!, $asg: String!, $men: String!) {
+               viewer { login pullRequests(first: 50, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { id updatedAt url } } }
+               rev: search(query: $rev, type: ISSUE, first: 100) { nodes { ...F } }
+               asg: search(query: $asg, type: ISSUE, first: 50) { nodes { ...F } }
+               men: search(query: $men, type: ISSUE, first: 50) { nodes { ...F } }
+             }
+             fragment F on Node { ... on Issue { id updatedAt url } ... on PullRequest { id updatedAt url } }",
+            json!({
+                "rev": format!("is:open is:pr {review}:@me archived:false"),
+                "asg": "is:open assignee:@me archived:false",
+                "men": format!("mentions:@me updated:>={}", &since[..10]),
+            }),
+        )?;
+        let login = text(&data["viewer"]["login"]);
+        if login.is_empty() {
+            bail!("GitHub did not say who is signed in");
+        }
+        let mut found: Vec<Found> = vec![];
+        let mut urls: Vec<String> = vec![];
+        let own = &data["viewer"]["pullRequests"]["nodes"];
+        for (list, mine) in [
+            (own, true),
+            (&data["rev"]["nodes"], false),
+            (&data["asg"]["nodes"], false),
+            (&data["men"]["nodes"], false),
+        ] {
+            for n in items(list) {
+                let id = text(&n["id"]);
+                if !id.is_empty() && !found.iter().any(|f| f.node_id == id) {
+                    urls.push(text(&n["url"]));
+                    found.push(Found { node_id: id, updated_at: text(&n["updatedAt"]), mine });
+                }
+            }
+        }
+        // Search can miss mentions inside review threads. The notification feed has them.
+        let path = format!("notifications?all=true&participating=true&per_page=50&since={since}");
+        let feed = self.call(&[&path], None)?;
+        let extra: Vec<String> = items(&feed)
+            .filter(|n| matches!(n["reason"].as_str(), Some("mention" | "team_mention")))
+            .filter_map(|n| web_url(n["subject"]["url"].as_str()?))
+            .filter(|u| !urls.contains(u))
+            .collect();
+        found.extend(self.resolve(&extra)?);
+        Ok((login, found))
+    }
+
+    fn resolve(&self, urls: &[String]) -> Result<Vec<Found>> {
+        if urls.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut params = String::new();
+        let mut fields = String::new();
+        let mut vars = json!({});
+        for (i, u) in urls.iter().enumerate() {
+            params += &format!("$u{i}: URI! ");
+            fields += &format!(
+                "r{i}: resource(url: $u{i}) {{ ... on Issue {{ id updatedAt }} ... on PullRequest {{ id updatedAt }} }} "
+            );
+            vars[format!("u{i}")] = json!(u);
+        }
+        let data = self.graphql(&format!("query({params}) {{ {fields} }}"), vars)?;
+        Ok((0..urls.len())
+            .map(|i| &data[format!("r{i}")])
+            .filter(|n| n["id"].is_string())
+            .map(|n| Found { node_id: text(&n["id"]), updated_at: text(&n["updatedAt"]), mine: false })
+            .collect())
+    }
+
+    /// Read full details. Items the user can no longer see are left out.
+    pub fn details(&self, ids: &[String]) -> Result<Vec<Item>> {
+        let mut out = vec![];
+        for part in ids.chunks(DETAILS_PER_CALL) {
+            let data = self.graphql(DETAIL_QUERY, json!({ "ids": part }))?;
+            out.extend(items(&data["nodes"]).filter_map(parse_item));
+        }
+        Ok(out)
+    }
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+fn items(v: &Value) -> impl Iterator<Item = &Value> + Clone {
+    v.as_array().into_iter().flatten().filter(|n| !n.is_null())
+}
+
+fn seconds(v: &Value) -> i64 {
+    v.as_str()
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .map_or(0, |t| t.as_second())
+}
+
+/// `https://api.github.com/repos/o/r/pulls/1` to `https://github.com/o/r/pull/1`
+fn web_url(api: &str) -> Option<String> {
+    let rest = api.strip_prefix("https://api.github.com/repos/")?;
+    (rest.contains("/pulls/") || rest.contains("/issues/"))
+        .then(|| format!("https://github.com/{}", rest.replace("/pulls/", "/pull/")))
+}
+
+fn parse_comment(n: &Value, time: &str) -> Comment {
+    Comment {
+        id: text(&n["id"]),
+        url: text(&n["url"]),
+        body: text(&n["body"]),
+        author: text(&n["author"]["login"]),
+        is_bot: n["author"]["__typename"] == "Bot",
+        at: seconds(&n[time]),
+    }
+}
+
+pub fn parse_item(n: &Value) -> Option<Item> {
+    let is_pr = match n["__typename"].as_str()? {
+        "PullRequest" => true,
+        "Issue" => false,
+        _ => return None,
+    };
+    let number = n["number"].as_i64()?;
+    let mut comments: Vec<Comment> =
+        items(&n["comments"]["nodes"]).map(|c| parse_comment(c, "createdAt")).collect();
+    let mut reviews = vec![];
+    for r in items(&n["reviews"]["nodes"]) {
+        comments.extend(items(&r["comments"]["nodes"]).map(|c| parse_comment(c, "createdAt")));
+        reviews.push(Review { state: text(&r["state"]), comment: parse_comment(r, "submittedAt") });
+    }
+    let reviewers = items(&n["reviewRequests"]["nodes"]).map(|r| &r["requestedReviewer"]);
+    let mut asked: Vec<String> = reviewers
+        .clone()
+        .chain(items(&n["timelineItems"]["nodes"]).map(|e| &e["requestedReviewer"]))
+        .map(|r| text(&r["login"]))
+        .filter(|l| !l.is_empty())
+        .collect();
+    asked.sort();
+    asked.dedup();
+    let checks = &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
+    Some(Item {
+        node_id: text(&n["id"]),
+        key: format!("{}#{number}", n["repository"]["nameWithOwner"].as_str()?),
+        number,
+        is_pr,
+        title: text(&n["title"]),
+        url: text(&n["url"]),
+        open: n["state"] == "OPEN",
+        merged: n["state"] == "MERGED",
+        body: text(&n["body"]),
+        author: text(&n["author"]["login"]),
+        author_is_bot: n["author"]["__typename"] == "Bot",
+        created_at: seconds(&n["createdAt"]),
+        updated_at: text(&n["updatedAt"]),
+        branch: text(&n["headRefName"]),
+        assignees: items(&n["assignees"]["nodes"]).map(|a| text(&a["login"])).collect(),
+        reviewers: reviewers.clone().map(|r| text(&r["login"])).filter(|l| !l.is_empty()).collect(),
+        team_review: reviewers.clone().any(|r| r["__typename"] == "Team"),
+        asked,
+        comments,
+        reviews,
+        failing: items(checks).filter_map(failing_check).collect(),
+    })
+}
+
+fn failing_check(c: &Value) -> Option<(String, String)> {
+    let (name, state, url) = if c["__typename"] == "CheckRun" {
+        (&c["name"], &c["conclusion"], &c["detailsUrl"])
+    } else {
+        (&c["context"], &c["state"], &c["targetUrl"])
+    };
+    matches!(state.as_str(), Some("FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED"))
+        .then(|| (text(name), text(url)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_api_urls() {
+        assert_eq!(
+            web_url("https://api.github.com/repos/o/r/pulls/1").unwrap(),
+            "https://github.com/o/r/pull/1"
+        );
+        assert!(web_url("https://api.github.com/repos/o/r/releases/1").is_none());
+    }
+
+    #[test]
+    fn reads_a_pull_request() {
+        let item = parse_item(&json!({
+            "__typename": "PullRequest", "id": "PR_1", "number": 7, "title": "T", "url": "https://github.com/o/r/pull/7",
+            "state": "OPEN", "body": null, "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "u", "headRefName": "b",
+            "author": null, "repository": {"nameWithOwner": "o/r"},
+            "assignees": {"nodes": [{"login": "me"}]},
+            "comments": {"nodes": [{"id": "c1", "url": "x", "body": "hi", "createdAt": "2026-12-02T00:00:00Z", "author": {"login": "ci", "__typename": "Bot"}}]},
+            "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "User", "login": "me"}}, {"requestedReviewer": null}]},
+            "timelineItems": {"nodes": [{"requestedReviewer": {"login": "me"}}, {"requestedReviewer": {"login": "bob"}}, {"requestedReviewer": {}}]},
+            "reviews": {"nodes": [{"id": "r1", "url": "y", "state": "COMMENTED", "body": "", "submittedAt": "2026-12-03T00:00:00Z", "author": {"login": "ann", "__typename": "User"},
+                "comments": {"nodes": [{"id": "l1", "url": "z", "body": "line", "createdAt": "2026-12-03T00:00:00Z", "author": {"login": "ann", "__typename": "User"}}]}}]},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+                {"__typename": "CheckRun", "name": "unit", "conclusion": "FAILURE", "detailsUrl": "d"},
+                {"__typename": "CheckRun", "name": "lint", "conclusion": null, "status": "IN_PROGRESS", "detailsUrl": "d"},
+                {"__typename": "StatusContext", "context": "old-ci", "state": "ERROR", "targetUrl": null}]}}}}]}
+        })).unwrap();
+        assert_eq!(item.key, "o/r#7");
+        assert_eq!(item.reviewers, ["me"]);
+        assert_eq!(item.asked, ["bob", "me"]);
+        assert_eq!(item.comments.len(), 2);
+        assert!(item.comments[0].is_bot && !item.comments[1].is_bot);
+        assert_eq!(item.failing.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["unit", "old-ci"]);
+    }
+}

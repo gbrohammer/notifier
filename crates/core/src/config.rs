@@ -1,0 +1,90 @@
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::path::PathBuf;
+
+/// Settings from `config.toml`. Every field is optional in the file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Seconds between GitHub checks. GitHub asks for at least 60.
+    pub poll_seconds: u64,
+    /// Hours before an unread item that needs you is shown again. 0 turns it off.
+    pub reminder_hours: i64,
+    /// Also treat review requests to your teams as requests to you.
+    pub team_reviews: bool,
+    /// List a review request only if at most this many people were asked, you included.
+    /// Larger groups usually mean the whole team was added. 0 lists every request.
+    pub review_max_people: usize,
+    /// Event kinds that show a popup.
+    pub popups: Vec<String>,
+    /// Bots that use normal user accounts.
+    pub extra_bots: Vec<String>,
+    /// Jira project keys, such as ["ABC"]. Empty accepts any plausible key.
+    pub ticket_projects: Vec<String>,
+    /// Command used to reach GitHub.
+    pub gh: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            poll_seconds: 60,
+            reminder_hours: 4,
+            team_reviews: false,
+            review_max_people: 2,
+            popups: ["mention", "review_requested", "assigned", "build_failed"]
+                .map(String::from)
+                .to_vec(),
+            extra_bots: vec![],
+            ticket_projects: vec![],
+            gh: "gh".into(),
+        }
+    }
+}
+
+fn dirs() -> Result<directories::ProjectDirs> {
+    directories::ProjectDirs::from("", "", "notifier").context("no home directory found")
+}
+
+pub fn config_path() -> Result<PathBuf> {
+    Ok(dirs()?.config_dir().join("config.toml"))
+}
+
+/// Folder for the database. `NOTIFIER_DATA_DIR` overrides it, for testing.
+pub fn data_dir() -> Result<PathBuf> {
+    match std::env::var_os("NOTIFIER_DATA_DIR") {
+        Some(d) => Ok(d.into()),
+        None => Ok(dirs()?.data_dir().to_path_buf()),
+    }
+}
+
+impl Config {
+    /// Changes when a setting that decides which tasks exist changes. The number is raised
+    /// when the rules in the code change.
+    pub fn rules(&self) -> String {
+        format!(
+            "2 {} {} {:?} {:?}",
+            self.team_reviews, self.review_max_people, self.extra_bots, self.ticket_projects
+        )
+    }
+
+    pub fn load() -> Result<Config> {
+        let path = config_path()?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let mut c: Config =
+            toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
+        for p in &c.popups {
+            anyhow::ensure!(
+                crate::model::Kind::parse(p).is_some(),
+                "unknown popup kind \"{p}\" in {}",
+                path.display()
+            );
+        }
+        c.poll_seconds = c.poll_seconds.max(60);
+        Ok(c)
+    }
+}

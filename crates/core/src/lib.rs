@@ -1,0 +1,39 @@
+//! Shared logic for the notifier daemon, command-line tool and window.
+
+pub mod config;
+pub mod derive;
+pub mod github;
+pub mod model;
+pub mod store;
+pub mod sync;
+pub mod tickets;
+pub mod when;
+
+/// Current time in Unix seconds.
+pub fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "not a web address: {url}"
+    );
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let status = cmd.status()?;
+    anyhow::ensure!(status.success(), "could not open {url}");
+    Ok(())
+}

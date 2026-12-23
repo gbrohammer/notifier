@@ -1,0 +1,10 @@
+[package]
+name = "notifier-daemon"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+notifier-core.workspace = true
+anyhow.workspace = true
+notify-rust.workspace = true

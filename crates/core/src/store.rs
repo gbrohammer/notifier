@@ -1,0 +1,582 @@
+use crate::derive::excerpt;
+use crate::github::Item;
+use crate::model::*;
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use std::path::Path;
+use std::time::Duration;
+
+const KEEP_EVENTS_DAYS: i64 = 90;
+
+const SCHEMA_1: &str = "
+CREATE TABLE tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'todo',
+  auto INTEGER NOT NULL DEFAULT 0,
+  priority INTEGER NOT NULL DEFAULT 0,
+  due_at INTEGER,
+  due_shown INTEGER NOT NULL DEFAULT 0,
+  snoozed_until INTEGER,
+  reminded_at INTEGER,
+  folder TEXT,
+  summary_line TEXT,
+  summary TEXT,
+  progress INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE links (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  url TEXT NOT NULL DEFAULT '',
+  UNIQUE (task_id, kind, ref)
+);
+CREATE INDEX links_ref ON links(kind, ref);
+CREATE TABLE events (
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  item TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  url TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  seen_at INTEGER NOT NULL,
+  read INTEGER NOT NULL DEFAULT 0,
+  resolved INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX events_task ON events(task_id);
+CREATE TABLE items (
+  node_id TEXT PRIMARY KEY,
+  updated_at TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  seen_at INTEGER NOT NULL
+);
+CREATE TABLE rules (
+  id INTEGER PRIMARY KEY,
+  project TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  target TEXT NOT NULL,
+  automatic INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (project, trigger)
+);
+CREATE TABLE sync_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+pub struct Store {
+    db: Connection,
+}
+
+fn read_task(r: &Row) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: r.get("id")?,
+        title: r.get("title")?,
+        status: Status::parse(&r.get::<_, String>("status")?),
+        due_at: r.get("due_at")?,
+        snoozed_until: r.get("snoozed_until")?,
+    })
+}
+
+impl Store {
+    pub fn open_default() -> Result<Store> {
+        let dir = crate::config::data_dir()?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        private(&dir, 0o700)?;
+        let file = dir.join("notifier.db");
+        // Create the file with tight permissions before SQLite writes to it. The write-ahead
+        // log copies them.
+        std::fs::OpenOptions::new().create(true).append(true).open(&file)?;
+        private(&file, 0o600)?;
+        Store::setup(Connection::open(&file)?).with_context(|| format!("opening {}", file.display()))
+    }
+
+    pub fn in_memory() -> Result<Store> {
+        Store::setup(Connection::open_in_memory()?)
+    }
+
+    fn setup(mut db: Connection) -> Result<Store> {
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.pragma_update(None, "cache_size", -512)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(version <= 1, "the database was made by a newer version of notifier");
+        if version < 1 {
+            tx.execute_batch(SCHEMA_1)?;
+            tx.pragma_update(None, "user_version", 1)?;
+        }
+        tx.commit()?;
+        Ok(Store { db })
+    }
+
+    // --- sync state
+
+    pub fn state(&self, name: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT value FROM sync_state WHERE name = ?1", [name], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_state(&self, name: &str, value: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO sync_state VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET value = ?2",
+            [name, value],
+        )?;
+        Ok(())
+    }
+
+    /// Last seen version of an item.
+    pub fn item_version(&self, node_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT updated_at FROM items WHERE node_id = ?1", [node_id], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Items behind tasks that are still open.
+    pub fn tracked_items(&self) -> Result<Vec<String>> {
+        let mut q = self.db.prepare(
+            "SELECT node_id FROM items JOIN tasks ON tasks.id = task_id WHERE status <> 'done'",
+        )?;
+        Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Save what a sync found on one item. Returns events that are new to the user.
+    /// `baseline` marks the first sync, when updates that need no action start as read.
+    pub fn apply(
+        &mut self,
+        item: &Item,
+        mine: bool,
+        events: &[Event],
+        tickets: &[String],
+        baseline: bool,
+        now: i64,
+    ) -> Result<Vec<Fresh>> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let link_kind = if item.is_pr { "pr" } else { "issue" };
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT task_id FROM links WHERE kind = ?1 AND ref = ?2 ORDER BY task_id DESC LIMIT 1",
+                [link_kind, &item.key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let own_open = mine && item.open;
+        let wanted = own_open
+            || events.iter().any(|e| {
+                !e.handled && matches!(e.kind, Kind::Mention | Kind::ReviewRequested | Kind::Assigned)
+            });
+        let task_id = match existing {
+            Some(id) => Some(id),
+            None if wanted => {
+                let status = if own_open { Status::InProgress } else { Status::Todo };
+                tx.execute(
+                    "INSERT INTO tasks (title, status, auto, created_at, updated_at) VALUES (?1, ?2, 1, ?3, ?3)",
+                    params![title_for(item, mine, events), status.as_str(), now],
+                )?;
+                Some(tx.last_insert_rowid())
+            }
+            None => None,
+        };
+        tx.execute(
+            "INSERT INTO items VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (node_id) DO UPDATE SET updated_at = ?2, task_id = ?3, seen_at = ?4",
+            params![item.node_id, item.updated_at, task_id, now],
+        )?;
+        let Some(task_id) = task_id else {
+            tx.commit()?;
+            return Ok(vec![]);
+        };
+        add_link(&tx, task_id, link_kind, &item.key, &item.url)?;
+        for t in tickets {
+            add_link(&tx, task_id, "ticket", t, "")?;
+        }
+
+        let mut fresh = vec![];
+        for e in events {
+            let old: Option<bool> = tx
+                .query_row("SELECT resolved FROM events WHERE key = ?1", [&e.key], |r| r.get(0))
+                .optional()?;
+            let is_new = match old {
+                None => {
+                    let old_news = !e.kind.needs_you() && (baseline || e.at < now - 86400);
+                    tx.execute(
+                        "INSERT INTO events (key, task_id, item, kind, text, url, at, seen_at, read, resolved)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![e.key, task_id, item.node_id, e.kind.as_str(), e.text, e.url, e.at, now, e.handled || old_news, e.handled],
+                    )?;
+                    !e.handled && !old_news
+                }
+                // A state that had cleared is back, such as a check failing again.
+                Some(true) if e.kind.is_state() => {
+                    tx.execute(
+                        "UPDATE events SET resolved = 0, read = 0, at = ?2, seen_at = ?2, url = ?3 WHERE key = ?1",
+                        params![e.key, now, e.url],
+                    )?;
+                    true
+                }
+                Some(false) if e.handled => {
+                    tx.execute("UPDATE events SET resolved = 1, read = 1 WHERE key = ?1", [&e.key])?;
+                    false
+                }
+                _ => false,
+            };
+            if is_new {
+                fresh.push(Fresh { task_id, task_title: String::new(), kind: e.kind, text: e.text.clone(), url: e.url.clone() });
+            }
+        }
+
+        // States that no longer hold are over.
+        let open_states: Vec<(String, String)> = tx
+            .prepare("SELECT key, kind FROM events WHERE item = ?1 AND resolved = 0")?
+            .query_map([&item.node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (key, kind) in open_states {
+            let state = Kind::parse(&kind).is_some_and(Kind::is_state);
+            if state && !events.iter().any(|e| e.key == key) {
+                tx.execute("UPDATE events SET resolved = 1, read = 1 WHERE key = ?1", [&key])?;
+            }
+        }
+
+        let status: String =
+            tx.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))?;
+        let done = status == "done";
+        let waiting: i64 = tx.query_row(
+            "SELECT count(*) FROM events WHERE task_id = ?1 AND resolved = 0
+             AND kind IN ('mention', 'review_requested', 'assigned')",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        if done && fresh.iter().any(|f| f.kind.needs_you()) {
+            let back = if own_open { Status::InProgress } else { Status::Todo };
+            set_status(&tx, task_id, back, now)?;
+        } else if !done && waiting == 0 && !own_open {
+            // Only tasks made from GitHub close by themselves, and only when nothing else on
+            // them is open.
+            let auto: bool = tx.query_row("SELECT auto FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))?;
+            if auto {
+                set_status(&tx, task_id, Status::Done, now)?;
+            }
+        }
+        let title: String =
+            tx.query_row("SELECT title FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))?;
+        tx.commit()?;
+        for f in &mut fresh {
+            f.task_title = title.clone();
+        }
+        Ok(fresh)
+    }
+
+    // --- tasks
+
+    pub fn add_task(&self, title: &str, due_at: Option<i64>, now: i64) -> Result<i64> {
+        let title = title.trim();
+        ensure!(!title.is_empty(), "a task needs a title");
+        self.db.execute(
+            "INSERT INTO tasks (title, due_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+            params![title, due_at, now],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn task(&self, id: i64) -> Result<Task> {
+        self.db
+            .query_row("SELECT * FROM tasks WHERE id = ?1", [id], read_task)
+            .optional()?
+            .with_context(|| format!("there is no task {id}"))
+    }
+
+    /// All tasks, those that need the user first.
+    pub fn tasks(&self) -> Result<Vec<Task>> {
+        let mut q = self.db.prepare(
+            "SELECT t.*, (SELECT max(CASE kind WHEN 'mention' THEN 3 WHEN 'build_failed' THEN 2 ELSE 1 END)
+                          FROM events e WHERE e.task_id = t.id AND resolved = 0
+                          AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested')) AS rank
+             FROM tasks t ORDER BY coalesce(rank, 0) DESC, due_at IS NULL, due_at, updated_at DESC, id",
+        )?;
+        Ok(q.query_map([], read_task)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Events of a task, newest first.
+    pub fn events(&self, task_id: i64) -> Result<Vec<StoredEvent>> {
+        let mut q = self.db.prepare(
+            "SELECT kind, text, url, at, read, resolved FROM events WHERE task_id = ?1 ORDER BY at DESC, id DESC",
+        )?;
+        let rows = q.query_map([task_id], |r| {
+            Ok(StoredEvent {
+                kind: Kind::parse(&r.get::<_, String>(0)?).unwrap_or(Kind::Comment),
+                text: r.get(1)?,
+                url: r.get(2)?,
+                at: r.get(3)?,
+                read: r.get(4)?,
+                resolved: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn links(&self, task_id: i64) -> Result<Vec<Link>> {
+        let mut q = self.db.prepare("SELECT kind, ref, url FROM links WHERE task_id = ?1 ORDER BY id")?;
+        let rows = q.query_map([task_id], |r| {
+            Ok(Link { kind: r.get(0)?, reference: r.get(1)?, url: r.get(2)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn link(&mut self, task_id: i64, kind: &str, reference: &str, url: &str) -> Result<()> {
+        self.task(task_id)?;
+        let tx = self.db.transaction()?;
+        add_link(&tx, task_id, kind, reference, url)?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn set_status(&mut self, id: i64, status: Status, now: i64) -> Result<Task> {
+        self.task(id)?;
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        set_status(&tx, id, status, now)?;
+        if status == Status::Done {
+            tx.execute("UPDATE events SET read = 1 WHERE task_id = ?1", [id])?;
+            // Mentions and requested changes are dealt with. States clear when GitHub says so.
+            tx.execute(
+                "UPDATE events SET resolved = 1 WHERE task_id = ?1 AND kind IN ('mention', 'changes_requested')",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        self.task(id)
+    }
+
+    pub fn snooze(&self, id: i64, until: i64) -> Result<Task> {
+        self.task(id)?;
+        self.db.execute("UPDATE tasks SET snoozed_until = ?2 WHERE id = ?1", [id, until])?;
+        self.task(id)
+    }
+
+    pub fn mark_read(&self, id: i64) -> Result<()> {
+        self.db.execute("UPDATE events SET read = 1 WHERE task_id = ?1", [id])?;
+        Ok(())
+    }
+
+    // --- timers
+
+    /// Tasks whose snooze has just ended.
+    pub fn wake_snoozed(&self, now: i64) -> Result<Vec<Task>> {
+        self.timer("snoozed_until <= ?1", "snoozed_until = NULL, reminded_at = ?1", now)
+    }
+
+    /// Tasks that have just become due.
+    pub fn take_due(&self, now: i64) -> Result<Vec<Task>> {
+        self.timer("due_shown = 0 AND due_at <= ?1 AND snoozed_until IS NULL", "due_shown = 1", now)
+    }
+
+    /// Tasks with something unread that needs the user, not shown for `hours`.
+    pub fn take_reminders(&self, hours: i64, now: i64) -> Result<Vec<Task>> {
+        if hours <= 0 {
+            return Ok(vec![]);
+        }
+        let limit = now - hours * 3600;
+        self.timer(
+            &format!(
+                "snoozed_until IS NULL AND coalesce(reminded_at, 0) <= {limit} AND ?1 AND id IN (
+                   SELECT task_id FROM events WHERE read = 0 AND resolved = 0 AND seen_at <= {limit}
+                   AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested'))"
+            ),
+            "reminded_at = ?1",
+            now,
+        )
+    }
+
+    fn timer(&self, condition: &str, change: &str, now: i64) -> Result<Vec<Task>> {
+        let mut q = self.db.prepare(&format!("SELECT * FROM tasks WHERE status <> 'done' AND {condition} ORDER BY id"))?;
+        let tasks: Vec<Task> = q.query_map([now], read_task)?.collect::<Result<_, _>>()?;
+        for t in &tasks {
+            // Both parameters are always used, so the statement shape stays the same.
+            self.db.execute(&format!("UPDATE tasks SET {change} WHERE id = ?2 AND ?1"), [now, t.id])?;
+        }
+        Ok(tasks)
+    }
+
+    /// Drop old finished events, and items nobody has looked at for as long.
+    pub fn clean(&self, now: i64) -> Result<()> {
+        let old = now - KEEP_EVENTS_DAYS * 86400;
+        self.db.execute(
+            "DELETE FROM events WHERE at < ?1 AND seen_at < ?1 AND read = 1
+             AND task_id IN (SELECT id FROM tasks WHERE status = 'done')",
+            [old],
+        )?;
+        self.db.execute("DELETE FROM items WHERE seen_at < ?1 AND task_id IS NULL", [old])?;
+        Ok(())
+    }
+}
+
+fn private(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+fn add_link(tx: &Transaction, task_id: i64, kind: &str, reference: &str, url: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO links (task_id, kind, ref, url) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+        params![task_id, kind, reference, url],
+    )?;
+    Ok(())
+}
+
+fn set_status(tx: &Transaction, id: i64, status: Status, now: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE tasks SET status = ?2, updated_at = ?3, snoozed_until = NULL WHERE id = ?1",
+        params![id, status.as_str(), now],
+    )?;
+    Ok(())
+}
+
+fn title_for(item: &Item, mine: bool, events: &[Event]) -> String {
+    let has = |k| events.iter().any(|e| e.kind == k && !e.handled);
+    let title = excerpt(&item.title);
+    if mine {
+        title
+    } else if has(Kind::ReviewRequested) {
+        format!("Review “{title}”")
+    } else if has(Kind::Mention) {
+        format!("Reply on “{title}”")
+    } else {
+        title
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 2_000_000_000;
+
+    fn item(n: i64) -> Item {
+        Item { node_id: format!("N{n}"), key: format!("o/r#{n}"), number: n, is_pr: true, title: "Fix it".into(), open: true, updated_at: "1".into(), ..Default::default() }
+    }
+
+    fn event(key: &str, kind: Kind) -> Event {
+        Event { key: key.into(), kind, text: "t".into(), url: "https://x".into(), at: NOW, handled: false }
+    }
+
+    fn status(s: &Store) -> Status {
+        s.tasks().unwrap()[0].status
+    }
+
+    #[test]
+    fn review_opens_once_and_closes_itself() {
+        let mut s = Store::in_memory().unwrap();
+        let e = [event("r", Kind::ReviewRequested)];
+        assert_eq!(s.apply(&item(1), false, &e, &["ABC-1".into()], false, NOW).unwrap().len(), 1);
+        assert_eq!(s.apply(&item(1), false, &e, &["ABC-1".into()], false, NOW).unwrap().len(), 0);
+        assert_eq!(s.tasks().unwrap()[0].title, "Review “Fix it”");
+        assert_eq!(s.links(1).unwrap().len(), 2);
+        s.apply(&item(1), false, &[], &[], false, NOW).unwrap();
+        assert_eq!(status(&s), Status::Done);
+        // Asked again: the same task comes back.
+        assert_eq!(s.apply(&item(1), false, &e, &[], false, NOW).unwrap().len(), 1);
+        assert_eq!((status(&s), s.tasks().unwrap().len()), (Status::Todo, 1));
+    }
+
+    #[test]
+    fn mention_stays_until_ticked_off() {
+        let mut s = Store::in_memory().unwrap();
+        let e = [event("m", Kind::Mention)];
+        s.apply(&item(1), false, &e, &[], false, NOW).unwrap();
+        let mut closed = item(1);
+        closed.open = false;
+        // The comment may also fall out of the last thirty; that must not close it.
+        s.apply(&closed, false, &[], &[], false, NOW).unwrap();
+        assert_eq!(status(&s), Status::Todo);
+        s.set_status(1, Status::Done, NOW).unwrap();
+        assert!(s.apply(&item(1), false, &e, &[], false, NOW).unwrap().is_empty());
+        assert_eq!(status(&s), Status::Done);
+        s.apply(&item(1), false, &[event("m2", Kind::Mention)], &[], false, NOW).unwrap();
+        assert_eq!(status(&s), Status::Todo);
+    }
+
+    #[test]
+    fn done_by_hand_stays_done_while_the_request_is_open() {
+        let mut s = Store::in_memory().unwrap();
+        let e = [event("r", Kind::ReviewRequested)];
+        s.apply(&item(1), false, &e, &[], false, NOW).unwrap();
+        s.set_status(1, Status::Done, NOW).unwrap();
+        assert!(s.apply(&item(1), false, &e, &[], false, NOW).unwrap().is_empty());
+        assert_eq!(status(&s), Status::Done);
+    }
+
+    #[test]
+    fn own_pr_tracks_builds_and_closes_on_merge() {
+        let mut s = Store::in_memory().unwrap();
+        let fail = [event("b", Kind::BuildFailed)];
+        assert_eq!(s.apply(&item(1), true, &fail, &[], false, NOW).unwrap().len(), 1);
+        assert_eq!(status(&s), Status::InProgress);
+        s.apply(&item(1), true, &[], &[], false, NOW).unwrap();
+        assert!(s.events(1).unwrap()[0].resolved);
+        assert_eq!(s.apply(&item(1), true, &fail, &[], false, NOW).unwrap().len(), 1);
+        let mut merged = item(1);
+        (merged.open, merged.merged) = (false, true);
+        s.apply(&merged, true, &[], &[], false, NOW).unwrap();
+        assert_eq!(status(&s), Status::Done);
+    }
+
+    #[test]
+    fn first_sync_keeps_updates_quiet() {
+        let mut s = Store::in_memory().unwrap();
+        let e = [event("b", Kind::BotComment), event("c", Kind::ChangesRequested)];
+        let fresh = s.apply(&item(1), true, &e, &[], true, NOW).unwrap();
+        assert_eq!(fresh.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::ChangesRequested]);
+    }
+
+    #[test]
+    fn irrelevant_items_make_no_task() {
+        let mut s = Store::in_memory().unwrap();
+        s.apply(&item(1), false, &[], &[], false, NOW).unwrap();
+        assert!(s.tasks().unwrap().is_empty());
+        assert_eq!(s.item_version("N1").unwrap().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn timers_fire_once() {
+        let mut s = Store::in_memory().unwrap();
+        let id = s.add_task("Call", Some(NOW + 10), NOW).unwrap();
+        assert!(s.take_due(NOW).unwrap().is_empty());
+        assert_eq!(s.take_due(NOW + 10).unwrap().len(), 1);
+        assert!(s.take_due(NOW + 11).unwrap().is_empty());
+        s.snooze(id, NOW + 50).unwrap();
+        assert!(s.wake_snoozed(NOW + 49).unwrap().is_empty());
+        assert_eq!(s.wake_snoozed(NOW + 50).unwrap().len(), 1);
+        assert!(s.wake_snoozed(NOW + 51).unwrap().is_empty());
+
+        s.apply(&item(1), false, &[event("m", Kind::Mention)], &[], false, NOW).unwrap();
+        assert!(s.take_reminders(4, NOW + 3 * 3600).unwrap().is_empty());
+        assert_eq!(s.take_reminders(4, NOW + 4 * 3600).unwrap().len(), 1);
+        assert!(s.take_reminders(4, NOW + 5 * 3600).unwrap().is_empty());
+        assert_eq!(s.take_reminders(4, NOW + 8 * 3600).unwrap().len(), 1);
+        s.mark_read(2).unwrap();
+        assert!(s.take_reminders(4, NOW + 20 * 3600).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cleaning_keeps_open_work() {
+        let mut s = Store::in_memory().unwrap();
+        s.apply(&item(1), false, &[event("m", Kind::Mention)], &[], false, NOW).unwrap();
+        let later = NOW + 100 * 86400;
+        s.clean(later).unwrap();
+        assert_eq!(s.events(1).unwrap().len(), 1);
+        s.set_status(1, Status::Done, NOW).unwrap();
+        s.clean(later).unwrap();
+        assert!(s.events(1).unwrap().is_empty());
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "notifier"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+notifier-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+directories.workspace = true
