@@ -8,6 +8,7 @@ pub mod config;
 pub mod derive;
 pub mod github;
 pub mod groups;
+pub mod inbox;
 pub mod intake;
 pub mod model;
 pub mod notes;

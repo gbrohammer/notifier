@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::tools;
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -295,6 +295,25 @@ impl GitHub<'_> {
         Ok(out)
     }
 
+    /// Mark the notifications about one page as read, or take them out of the inbox.
+    pub fn settle(&self, repo: &str, url: &str, remove: bool) -> Result<()> {
+        ensure!(repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) && !repo.contains(".."), "not a repository");
+        for page in 1..=4 {
+            let list = self.call(&[&format!("repos/{repo}/notifications?all={remove}&per_page=50&page={page}")], None)?;
+            for id in threads(&list, url) {
+                let mut cmd = crate::tools::command(&self.config.gh);
+                cmd.args(["api", "--silent", "--method", if remove { "DELETE" } else { "PATCH" }]);
+                cmd.arg(format!("notifications/threads/{id}")).env("GH_PROMPT_DISABLED", "1");
+                let out = tools::run(cmd, None, TIME_LIMIT)?;
+                ensure!(out.status.success(), "gh: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            if items(&list).count() < 50 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Names of the rules on a branch, such as `update` when nobody may change it. Not
     /// everyone may read them.
     pub fn branch_rules(&self, repo: &str, branch: &str) -> Vec<String> {
@@ -306,6 +325,15 @@ impl GitHub<'_> {
         let path = format!("repos/{repo}/rules/branches/{}", branch.replace('/', "%2F"));
         self.call(&[&path], None).map(|v| items(&v).map(|r| text(&r["type"])).collect()).unwrap_or_default()
     }
+}
+
+/// Notifications about one page.
+fn threads(list: &Value, url: &str) -> Vec<String> {
+    items(list)
+        .filter(|n| n["subject"]["url"].as_str().and_then(web_url).is_some_and(|u| u.eq_ignore_ascii_case(url)))
+        .map(|n| text(&n["id"]))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .collect()
 }
 
 fn text(v: &Value) -> String {
@@ -422,6 +450,13 @@ fn failing_check(c: &Value) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_notifications_of_a_page() {
+        let n = |id: &str, url: Value| json!({ "id": id, "subject": { "url": url } });
+        let list = json!([n("1", json!("https://api.github.com/repos/O/r/pulls/7")), n("2", json!("https://api.github.com/repos/o/r/pulls/70")), n("3", Value::Null), n("../4", json!("https://api.github.com/repos/o/r/pulls/7"))]);
+        assert_eq!(threads(&list, "https://github.com/o/r/pull/7"), ["1"]);
+    }
 
     #[test]
     fn converts_api_urls() {

@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use notifier_core::model::{Category, Kind, Status, Task};
 use notifier_core::boards::Stage;
+use notifier_core::inbox::Inbox;
 use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
 use notifier_core::config::Config;
@@ -231,6 +232,14 @@ pub fn run(args: &[String]) -> Result<()> {
     ui.on_pick_interval(move |i| {
         r(&|s| match INTERVALS.get(i as usize) {
             Some((minutes, _)) => s.store.set_state("check_minutes", &minutes.to_string()),
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
+    ui.set_inbox_choices(model(Inbox::ALL.iter().map(|c| c.2.into()).collect()));
+    ui.on_pick_inbox(move |i| {
+        r(&|s| match Inbox::ALL.get(i as usize) {
+            Some(c) => s.store.set_state("done_inbox", c.1),
             None => Ok(()),
         })
     });
@@ -546,6 +555,8 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     ui.set_away(s.away);
     let every = s.store.check_every(&Config::load().unwrap_or_default()).unwrap_or(900);
     ui.set_interval(INTERVALS.iter().position(|i| i.0 * 60 == every).map_or(-1, |i| i as i32));
+    let inbox = Inbox::wanted(&s.store).unwrap_or(Inbox::Read);
+    ui.set_inbox(Inbox::ALL.iter().position(|c| c.0 == inbox).map_or(-1, |i| i as i32));
     let last = s.store.state("github_last_sync").ok().flatten().and_then(|t| t.parse().ok());
     ui.set_last_check(last.map(|t| format!("Last checked {}.", when::show(t))).unwrap_or_default().into());
     ui.set_ai_intake(intake::enabled(&s.store).unwrap_or(false));

@@ -11,7 +11,7 @@ mod tray_native;
 mod window;
 
 use anyhow::{Context, Result};
-use notifier_core::{ai, autostart, groups, intake, notes, update};
+use notifier_core::{ai, autostart, groups, inbox, intake, notes, update};
 use notifier_core::config::{self, Config};
 use notifier_core::model::{Fresh, Kind};
 use notifier_core::store::Store;
@@ -95,6 +95,7 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
     let mut next_notes = 0;
     let mut next_intake = 0;
     let mut next_access = 0;
+    let mut next_inbox = 0;
     // Not at once: at login the network may not be up yet.
     let mut next_update = notifier_core::now() + 120;
     let mut gh = Health::new(Tool::Gh);
@@ -155,6 +156,10 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
             Ok(store.tools()?.iter().any(|t| t.tool == tool && matches!(t.access, Access::Ok | Access::Failing | Access::Unknown) && t.enabled != Some(false)))
         };
         let (atlassian, claude) = (ready(Tool::Twg)?, ready(Tool::Claude)?);
+        if now >= next_inbox && !store.tool_is_off(Tool::Gh)? && !store.ticked_off()?.is_empty() && let Err(e) = inbox::tidy(&store, &config) {
+            eprintln!("GitHub notifications: {e:#}");
+            next_inbox = now + every;
+        }
         if due && atlassian {
             store.set_activity("Reading Jira and Confluence", now)?;
             match sync::atlassian(&mut store, &config, claude) {

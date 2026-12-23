@@ -582,9 +582,23 @@ impl Store {
                 "UPDATE events SET resolved = 1 WHERE task_id = ?1 AND kind IN ('question', 'mention', 'changes_requested')",
                 [id],
             )?;
+            tx.execute("INSERT OR REPLACE INTO sync_state VALUES ('ticked:' || ?1, '1')", [id])?;
         }
         tx.commit()?;
         self.task(id)
+    }
+
+    /// Tasks that the user marked as done, whose notifications are still to be handled.
+    pub fn ticked_off(&self) -> Result<Vec<i64>> {
+        let mut q = self.db.prepare(
+            "SELECT id FROM tasks JOIN sync_state ON name = 'ticked:' || id WHERE status = 'done' ORDER BY id",
+        )?;
+        Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn tidied(&self, id: i64) -> Result<()> {
+        self.db.execute("DELETE FROM sync_state WHERE name = 'ticked:' || ?1", [id])?;
+        Ok(())
     }
 
     // --- tickets
@@ -1315,6 +1329,24 @@ mod tests {
         assert_eq!(s.task(2).unwrap().status, Status::Todo);
         s.drop_ticket("AB-1", NOW).unwrap();
         assert_eq!(s.task(2).unwrap().status, Status::Done);
+    }
+
+    #[test]
+    fn only_the_user_ticks_off() {
+        let mut s = Store::in_memory().unwrap();
+        s.apply(&item(1), true, &[], &[], false, NOW).unwrap();
+        s.apply(&item(2), true, &[], &[], false, NOW).unwrap();
+        s.apply(&Item { open: false, ..item(1) }, true, &[], &[], false, NOW).unwrap();
+        assert_eq!(s.task(1).unwrap().status, Status::Done);
+        assert!(s.ticked_off().unwrap().is_empty());
+        s.set_status(2, Status::Done, NOW).unwrap();
+        assert_eq!(s.ticked_off().unwrap(), [2]);
+        // Changed their mind.
+        s.set_status(2, Status::Todo, NOW).unwrap();
+        assert!(s.ticked_off().unwrap().is_empty());
+        s.set_status(2, Status::Done, NOW).unwrap();
+        s.tidied(2).unwrap();
+        assert!(s.ticked_off().unwrap().is_empty());
     }
 
     #[test]

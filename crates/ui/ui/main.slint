@@ -435,6 +435,9 @@ export component Main inherits Window {
     in property <bool> ai-groups;
     callback set-ai-groups(bool);
     in property <string> version;
+    in property <[string]> inbox-choices;
+    in property <int> inbox;
+    callback pick-inbox(int);
     in property <bool> can-update;
     /// The newer version that can be installed.
     in property <string> update-ready;
@@ -521,6 +524,18 @@ export component Main inherits Window {
                                     for c[i] in root.interval-choices: Btn { label: c; primary: i == root.interval; clicked => { root.pick-interval(i); } }
                                 }
                                 HorizontalLayout { alignment: start; Btn { label: "Check now"; clicked => { root.check-now(); } } }
+                            }
+                        }
+                        if root.section == 1: Rectangle {
+                            background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
+                            VerticalLayout {
+                                padding: 16px; spacing: 10px;
+                                Text { text: "When you mark a task as done"; font-size: 15px; font-weight: 600; color: Look.ink; }
+                                Text { text: "What happens to its notification in your GitHub inbox. New activity can bring it back."; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    for c[i] in root.inbox-choices: Btn { label: c; primary: i == root.inbox; clicked => { root.pick-inbox(i); } }
+                                }
                             }
                         }
                         if root.section == 1: SwitchCard {

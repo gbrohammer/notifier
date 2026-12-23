@@ -46,7 +46,8 @@ The gear opens the settings: tools, boards, starting at login, how often to chec
 (every 15 to 60 minutes) and updates.
 
 The icon left of a task shows what it asks of you: reply, review, code, fix, merge,
-test or look at a ticket. A click changes it. The number on the tray icon counts tasks
+test or look at a ticket. A click changes it. Marking a task as done also marks its GitHub notification as read; the
+settings can remove it from your inbox instead, or leave it alone. The number on the tray icon counts tasks
 with news you have not seen.
 
 ## Your pull requests
