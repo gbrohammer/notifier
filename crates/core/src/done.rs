@@ -4,6 +4,7 @@
 
 use crate::config::Config;
 use crate::inbox::GitHubInbox;
+use crate::pagerduty::Incidents;
 use crate::model::{Link, Status, Task};
 use crate::store::Store;
 use anyhow::{Context, Result, ensure};
@@ -75,6 +76,7 @@ pub trait Provider: Sync {
 
 pub const PROVIDERS: &[&dyn Provider] = &[
     &GitHubInbox,
+    &Incidents,
     #[cfg(debug_assertions)]
     &Demo,
 ];

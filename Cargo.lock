@@ -3089,9 +3089,7 @@ name = "notifier-core"
 version = "0.1.2"
 dependencies = [
  "anyhow",
- "base64",
  "directories",
- "getrandom",
  "jiff",
  "keyring",
  "rusqlite",

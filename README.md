@@ -31,6 +31,7 @@ and helps to install them and sign in:
 | Tool | For | |
 |---|---|---|
 | `gh` | GitHub mentions, reviews and builds | required |
+| PagerDuty | incidents assigned to you; needs your own API key, no program | optional |
 | `twg` | Jira tickets, and mentions in Jira and Confluence | optional |
 | `claude` | words, groups and sums up tasks, reads your Jira boards, explains tool errors | optional |
 

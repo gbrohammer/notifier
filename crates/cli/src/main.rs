@@ -229,8 +229,11 @@ fn main() -> Result<()> {
         Cmd::Sync => {
             let config = Config::load()?;
             let ready = |tool: Tool| -> Result<bool> { Ok(store.tools()?.iter().any(|t| t.tool == tool && t.access == Access::Ok && t.enabled != Some(false))) };
-            let (jira, claude) = (ready(Tool::Twg)?, ready(Tool::Claude)?);
+            let (jira, claude, pagerduty) = (ready(Tool::Twg)?, ready(Tool::Claude)?, ready(Tool::PagerDuty)?);
             let mut new = sync::github(&mut store, &config)?.fresh.len();
+            if pagerduty {
+                new += sync::pagerduty(&mut store)?.map_or(0, |o| o.fresh.len());
+            }
             if jira {
                 new += sync::atlassian(&mut store, &config, claude)?.fresh.len();
             }

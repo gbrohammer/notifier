@@ -156,10 +156,26 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
                 h.update(&mut store, &config, state, &error);
             }
         }
-        let ready = |tool: Tool| -> Result<bool> {
+        let ready = |store: &Store, tool: Tool| -> Result<bool> {
             Ok(store.tools()?.iter().any(|t| t.tool == tool && matches!(t.access, Access::Ok | Access::Failing | Access::Unknown) && t.enabled != Some(false)))
         };
-        let (atlassian, claude) = (ready(Tool::Twg)?, ready(Tool::Claude)?);
+        // Before Jira, which can take minutes.
+        if due && ready(&store, Tool::PagerDuty)? {
+            store.set_activity("Reading PagerDuty", now)?;
+            match sync::pagerduty(&mut store) {
+                Ok(Some(outcome)) => {
+                    others[2].update(&mut store, &config, Access::Ok, "");
+                    announce(outcome, &config);
+                }
+                Ok(None) => others[2].update(&mut store, &config, Access::SignedOut, ""),
+                Err(e) => {
+                    eprintln!("PagerDuty: {e:#}");
+                    others[2].update(&mut store, &config, Access::Unknown, &format!("{e:#}"));
+                }
+            }
+            store.set_activity("", now)?;
+        }
+        let (atlassian, claude) = (ready(&store, Tool::Twg)?, ready(&store, Tool::Claude)?);
         if now >= next_inbox && !store.ticked_off()?.is_empty() && let Err(e) = done::after(done::PROVIDERS, &store, &config) {
             eprintln!("after a finished task: {e:#}");
             next_inbox = now + every;
@@ -411,6 +427,7 @@ fn show_each(news: Vec<Fresh>, toast: bool) {
             Kind::Mention => "You were mentioned",
             Kind::ReviewRequested => "Your review is wanted",
             Kind::Assigned => "Assigned to you",
+            Kind::Incident => "Incident assigned to you",
             Kind::BuildFailed => "Build failed on your PR",
             Kind::ChangesRequested => "Changes requested",
             Kind::Approved => "Approved",
@@ -440,6 +457,7 @@ fn counts(kinds: impl Iterator<Item = Kind>) -> String {
             Kind::Mention => "mention",
             Kind::ReviewRequested => "review request",
             Kind::Assigned => "assignment",
+            Kind::Incident => "incident",
             Kind::BuildFailed => "failed build",
             Kind::Blocked => "blocked merge",
             Kind::ChangesRequested => "change request",

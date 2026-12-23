@@ -8,14 +8,7 @@ use std::time::Duration;
 
 pub struct Reply {
     pub status: u16,
-    pub headers: Vec<(String, String)>,
     pub body: String,
-}
-
-impl Reply {
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.as_str())
-    }
 }
 
 /// Is `curl` there?
@@ -25,24 +18,24 @@ pub fn ready() -> bool {
     run(c, None, Duration::from_secs(10)).is_ok_and(|o| o.status.success())
 }
 
-pub fn post(url: &str, headers: &[(&str, &str)], body: &str) -> Result<Reply> {
+pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> Result<Reply> {
     let local = url.starts_with("http://127.0.0.1:");
     ensure!(local || url.starts_with("https://"), "not a safe address: {url}");
     let mut c = command("curl");
     // -q: the user's own settings file could change where this goes.
     c.args(["-q", "-sS", "-i", "--max-time", "60", "--proto", if local { "=http" } else { "=https" }, "--config", "-"]);
-    let out = run(c, Some(settings(url, headers, body)?.into_bytes()), Duration::from_secs(70))?;
+    let out = run(c, Some(settings(method, url, headers, body)?.into_bytes()), Duration::from_secs(70))?;
     ensure!(out.status.success(), "no connection: {}", String::from_utf8_lossy(&out.stderr).trim());
     parse(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn settings(url: &str, headers: &[(&str, &str)], body: &str) -> Result<String> {
-    let mut lines = vec![format!("url = {}", quote(url)), "request = \"POST\"".into(), "header = \"Expect:\"".into()];
+fn settings(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> Result<String> {
+    let mut lines = vec![format!("url = {}", quote(url)), format!("request = {}", quote(method)), "header = \"Expect:\"".into()];
     for (name, value) in headers {
         ensure!(!value.contains(['\r', '\n']), "a header cannot have more than one line");
         lines.push(format!("header = {}", quote(&format!("{name}: {value}"))));
     }
-    lines.push(format!("data-raw = {}", quote(body)));
+    lines.extend(body.map(|b| format!("data-raw = {}", quote(b))));
     Ok(lines.join("\n") + "\n")
 }
 
@@ -55,55 +48,50 @@ fn parse(text: &str) -> Result<Reply> {
     let mut rest = text;
     loop {
         let (head, body) = rest.split_once("\r\n\r\n").context("not an answer from a web server")?;
-        let mut lines = head.lines();
-        let status = lines.next().and_then(|l| l.split(' ').nth(1)?.parse().ok()).context("not an answer from a web server")?;
+        let status = head.lines().next().and_then(|l| l.split(' ').nth(1)?.parse().ok()).context("not an answer from a web server")?;
         // A proxy or "100 Continue" comes before the real answer.
         if body.starts_with("HTTP/") {
             rest = body;
             continue;
         }
-        let headers = lines.filter_map(|l| l.split_once(':')).map(|(n, v)| (n.trim().into(), v.trim().into())).collect();
-        return Ok(Reply { status, headers, body: body.into() });
+        return Ok(Reply { status, body: body.into() });
     }
-}
-
-/// `application/x-www-form-urlencoded`, also for addresses.
-pub fn form(fields: &[(&str, &str)]) -> String {
-    fields.iter().map(|(k, v)| format!("{}={}", escape(k), escape(v))).collect::<Vec<_>>().join("&")
-}
-
-fn escape(s: &str) -> String {
-    s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
-}
-
-pub fn unescape(s: &str) -> String {
-    let (b, mut out, mut i) = (s.as_bytes(), vec![], 0);
-    while i < b.len() {
-        let hex = s.get(i + 1..i + 3).filter(|_| b[i] == b'%').and_then(|h| u8::from_str_radix(h, 16).ok());
-        out.push(hex.unwrap_or(if b[i] == b'+' { b' ' } else { b[i] }));
-        i += if hex.is_some() { 3 } else { 1 };
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Answer one request, and return it.
+    pub fn serve_one(server: &TcpListener, status: u16, headers: &str, body: &str) -> String {
+        let (mut s, _) = server.accept().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let (mut got, mut buf) = (String::new(), [0u8; 4096]);
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            got += std::str::from_utf8(&buf[..n]).unwrap();
+            let Some((head, body)) = got.split_once("\r\n\r\n") else { continue };
+            let length = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:")?.trim().parse::<usize>().ok()).unwrap_or(0);
+            if body.len() >= length {
+                break;
+            }
+        }
+        write!(s, "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        got
+    }
 
     #[test]
     fn escapes_what_people_type() {
-        assert_eq!(form(&[("a b", "é&=")]), "a%20b=%C3%A9%26%3D");
-        assert_eq!(unescape("a%20b+%C3%A9%2"), "a b é%2");
         assert_eq!(quote("say \"hi\"\\\nbye"), r#""say \"hi\"\\\nbye""#);
-        assert!(settings("https://x", &[("A", "b\nurl = \"http://evil\"")], "").is_err());
-        assert!(post("http://example.com", &[], "").is_err());
+        assert!(settings("GET", "https://x", &[("A", "b\nurl = \"http://evil\"")], None).is_err());
+        assert!(send("GET", "http://example.com", &[], None).is_err());
     }
 
     #[test]
     fn skips_answers_before_the_real_one() {
         let r = parse("HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 401 \r\nX-A: b\r\n\r\nno").unwrap();
-        assert_eq!((r.status, r.header("x-a"), r.body.as_str()), (401, Some("b"), "no"));
+        assert_eq!((r.status, r.body.as_str()), (401, "no"));
     }
 }

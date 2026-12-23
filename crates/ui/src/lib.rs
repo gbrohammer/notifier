@@ -39,8 +39,6 @@ struct State {
     /// The rows on screen, and what they print, to change only what is different.
     rows: Rc<VecModel<TaskRow>>,
     prints: Vec<(i32, String)>,
-    /// To copy while setting up PagerDuty. One list, so that rows can be compared.
-    values: ModelRc<slint::SharedString>,
     /// A question about finishing a task that is not on screen yet, and the one that is.
     ask: Option<(i64, done::Form)>,
     asked: Option<(i64, done::Form)>,
@@ -58,6 +56,14 @@ fn finish(s: &mut State, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// The first people, or whatever there is to pick, whose name contains the text.
+fn matches(form: &done::Form, choice: usize, text: &str) -> ModelRc<PickRow> {
+    let text = text.trim().to_lowercase();
+    let options = form.choices.get(choice).and_then(|c| c.pick.as_ref()).map(|p| p.1.as_slice()).unwrap_or_default();
+    let found = options.iter().enumerate().filter(|(_, o)| o.1.to_lowercase().contains(&text));
+    model(found.take(5).map(|(i, o)| PickRow { index: i as i32, name: o.1.as_str().into() }).collect())
+}
+
 fn show_question(ui: &Main, state: &RefCell<State>) {
     let mut s = state.borrow_mut();
     let Some((id, form)) = s.ask.take() else { return };
@@ -71,12 +77,12 @@ fn show_question(ui: &Main, state: &RefCell<State>) {
                 needs_comment: c.comment == done::Comment::Required,
                 takes_comment: c.comment != done::Comment::None,
                 pick: c.pick.as_ref().map(|p| p.0).unwrap_or_default().into(),
-                options: model(c.pick.iter().flat_map(|p| &p.1).map(|o| o.1.as_str().into()).collect()),
             })
             .collect(),
     ));
     ui.set_ask_problem("".into());
     ui.set_ask_busy(false);
+    ui.set_ask_matches(matches(&form, 0, ""));
     ui.set_asking(true);
     s.asked = Some((id, form));
 }
@@ -109,9 +115,7 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     // A popup can be about a task that just ended.
     let away = open.and_then(|id| store.task(id).ok()).is_some_and(|t| view::section(&t, now()).is_some());
-    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, rows: Rc::default(), prints: vec![], values: model(vec![pagerduty::REDIRECT.into(), pagerduty::SCOPES.into()]), ask: None, asked: None }));
-    ui.set_pd_regions(model(pagerduty::REGIONS.iter().map(|r| r.1.into()).collect()));
-    ui.set_pd_client(state.borrow().store.state("pagerduty_client")?.unwrap_or_default().into());
+    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, rows: Rc::default(), prints: vec![], ask: None, asked: None }));
     ui.set_tasks(ModelRc::from(state.borrow().rows.clone()));
     ui.set_setup(setup);
     ui.set_first_run(first_run && page.is_none());
@@ -192,6 +196,12 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             Ok(())
         })
+    });
+    let (weak, asked) = (ui.as_weak(), state.clone());
+    ui.on_search_ask(move |choice, text| {
+        if let (Some(ui), Some((_, form))) = (weak.upgrade(), &asked.borrow().asked) {
+            ui.set_ask_matches(matches(form, choice as usize, &text));
+        }
     });
     let (weak, asked) = (ui.as_weak(), state.clone());
     ui.on_answer_done(move |choice, comment, pick| {
@@ -282,13 +292,6 @@ pub fn run(args: &[String]) -> Result<()> {
         })
     });
     let r = run.clone();
-    ui.on_pd_pick_region(move |i| {
-        r(&|s| match pagerduty::REGIONS.get(i as usize) {
-            Some(region) => s.store.set_state("pagerduty_region", region.0),
-            None => Ok(()),
-        })
-    });
-    let r = run.clone();
     ui.on_pd_disconnect(move || {
         r(&|s| {
             pagerduty::disconnect(&s.store)?;
@@ -301,7 +304,7 @@ pub fn run(args: &[String]) -> Result<()> {
         std::thread::spawn(move || {
             let work = || -> Result<()> {
                 let mut store = Store::open_default()?;
-                store.set_state("pagerduty_waiting", &(now() + 300).to_string())?;
+                store.set_state("pagerduty_waiting", &(now() + 90).to_string())?;
                 let result = pagerduty::connect(&store, &client);
                 store.set_state("pagerduty_waiting", "")?;
                 result?;
@@ -309,10 +312,16 @@ pub fn run(args: &[String]) -> Result<()> {
                 store.enable_tool(Tool::PagerDuty, true, now())?;
                 store.set_state("sync_now", "1")
             };
-            let problem = work().err().map(|e| format!("{e:#}")).unwrap_or_default();
+            let result = work();
+            let worked = result.is_ok();
+            let problem = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.invoke_refresh();
                 ui.set_problem(problem.into());
+                if worked {
+                    // The key is in the password store now.
+                    ui.set_pd_client("".into());
+                }
             });
         });
     });
@@ -551,7 +560,7 @@ fn board_rows(store: &Store) -> Result<Vec<BoardRow>> {
         .collect())
 }
 
-fn tool_rows(store: &Store, values: &ModelRc<slint::SharedString>) -> Result<Vec<ToolRow>> {
+fn tool_rows(store: &Store) -> Result<Vec<ToolRow>> {
     let known = store.tools()?;
     let waiting = store.state("pagerduty_waiting")?.and_then(|t| t.parse().ok()).is_some_and(|t: i64| t > now());
     let lacks = store.state("pagerduty_lacks")?.filter(|t| !t.is_empty());
@@ -567,7 +576,6 @@ fn tool_rows(store: &Store, values: &ModelRc<slint::SharedString>) -> Result<Vec
                 name: tool.name().into(),
                 service: if web { tool.service().into() } else { format!("{} ({})", tool.service(), tool.name()).into() },
                 steps: if web { pagerduty::STEPS } else { "" }.into(),
-                values: if web { values.clone() } else { ModelRc::default() },
                 connected: web && access == Some(Access::Ok),
                 waiting: web && waiting,
                 purpose: tool.purpose().into(),
@@ -689,7 +697,6 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     ui.set_interval(INTERVALS.iter().position(|i| i.0 * 60 == every).map_or(-1, |i| i as i32));
     let inbox = Inbox::wanted(&s.store).unwrap_or(Inbox::Read);
     ui.set_inbox(Inbox::ALL.iter().position(|c| c.0 == inbox).map_or(-1, |i| i as i32));
-    ui.set_pd_region(pagerduty::region(&s.store).unwrap_or(0) as i32);
     let last = s.store.state("github_last_sync").ok().flatten().and_then(|t| t.parse().ok());
     ui.set_last_check(last.map(|t| format!("Last checked {}.", when::show(t))).unwrap_or_default().into());
     ui.set_ai_intake(intake::enabled(&s.store).unwrap_or(false));
@@ -710,7 +717,7 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     ui.set_auto_update(s.store.state("auto_update").ok().flatten().is_none_or(|v| v != "off"));
     ui.set_update_ready(s.store.state("update_ready").ok().flatten().unwrap_or_default().into());
     ui.set_update_status(s.store.state("update_status").ok().flatten().unwrap_or_default().into());
-    match (tool_rows(&s.store, &s.values), s.store.tools()) {
+    match (tool_rows(&s.store), s.store.tools()) {
         (Ok(rows), Ok(known)) => {
             // Replace the lists only after a change, so that focus stays where it is.
             if !ui.get_tools().iter().eq(rows.iter().cloned()) {
@@ -813,7 +820,12 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
     }
     let footer = if s.away { "Back to open tasks".into() } else { format!("Show snoozed ({snoozed}) and done ({done})") };
     let headline = if s.away { "Snoozed and done".into() } else { view::headline(needs) };
-    let out = if groups::enabled(&s.store)? && !s.away { grouped(s, out, &group_of)? } else { out };
+    // Those of a service stay when Claude does not group.
+    if !groups::enabled(&s.store)? {
+        let fixed = s.store.fixed_groups()?;
+        group_of.iter_mut().for_each(|g| *g = g.filter(|g| fixed.contains(g)));
+    }
+    let out = if s.away { out } else { grouped(s, out, &group_of)? };
     Ok((headline, footer, out))
 }
 

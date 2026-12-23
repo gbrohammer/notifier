@@ -1,4 +1,4 @@
-import { LineEdit, TextEdit, ComboBox, ScrollView, Switch, Palette, AboutSlint } from "std-widgets.slint";
+import { LineEdit, TextEdit, ScrollView, Switch, Palette, AboutSlint } from "std-widgets.slint";
 
 export struct EventRow { kind: string, text: string, when: string, url: string, tone: int, new: bool }
 export struct LinkRow { name: string, url: string }
@@ -28,11 +28,12 @@ export struct ToolRow {
     name: string, service: string, purpose: string, status: string, problem: string,
     command: string, fix: string, tone: int, found: bool, enabled: bool,
     /// For a service to connect to: how it is set up. Empty for a program.
-    steps: string, values: [string], connected: bool, waiting: bool,
+    steps: string, connected: bool, waiting: bool,
 }
 
 /// One way to finish a task, see done.rs.
-export struct DoneChoice { label: string, needs-comment: bool, takes-comment: bool, pick: string, options: [string] }
+export struct DoneChoice { label: string, needs-comment: bool, takes-comment: bool, pick: string }
+export struct PickRow { index: int, name: string }
 
 global Look {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
@@ -312,8 +313,7 @@ component ToolCard inherits Rectangle {
     callback fix; callback enable(bool);
     in-out property <string> client;
     in-out property <bool> unfolded;
-    in property <[string]> regions; in property <int> region;
-    callback connect(string); callback disconnect; callback pick-region(int);
+    callback connect(string); callback disconnect;
     border-width: 1px; border-color: Look.track; border-radius: 6px; background: Look.raised;
     VerticalLayout {
         padding: 16px; spacing: 6px;
@@ -329,31 +329,11 @@ component ToolCard inherits Rectangle {
         if root.t.steps != "" && !root.t.connected && root.unfolded: VerticalLayout {
             padding-top: 6px; spacing: 10px;
             Text { text: root.t.steps; font-size: 13px; color: Look.ink; wrap: word-wrap; }
-            for v in root.t.values: Rectangle {
-                background: Look.ground; border-radius: 4px;
-                HorizontalLayout {
-                    padding: 8px; padding-left: 10px; spacing: 8px;
-                    value := TextInput { horizontal-stretch: 1; text: v; read-only: true; font-family: "monospace"; font-size: 12px; color: Look.ink; wrap: word-wrap; single-line: false; vertical-alignment: center; }
-                    VerticalLayout {
-                        alignment: center;
-                        Btn {
-                            property <bool> done;
-                            height: 32px; label: self.done ? "Copied" : "Copy";
-                            clicked => { value.select-all(); value.copy(); self.done = true; }
-                        }
-                    }
-                }
-            }
-            HorizontalLayout {
-                spacing: 6px; alignment: start;
-                Text { text: "Region"; font-size: 13px; color: Look.ink; vertical-alignment: center; }
-                for r[i] in root.regions: Btn { height: 32px; label: r; primary: i == root.region; clicked => { root.pick-region(i); } }
-            }
-            LineEdit { height: 40px; font-size: 13px; placeholder-text: "Client ID"; text <=> root.client; accepted => { root.connect(root.client); } }
+            LineEdit { height: 40px; font-size: 13px; placeholder-text: "API key"; input-type: password; text <=> root.client; accepted => { root.connect(root.client); } }
             HorizontalLayout {
                 spacing: 8px; alignment: start;
-                Btn { label: root.t.waiting ? "Waiting for the browser…" : "Connect"; primary: true; opacity: root.client != "" && !root.t.waiting ? 1 : 0.5; clicked => { if (root.client != "" && !root.t.waiting) { root.connect(root.client); } } }
-                Btn { label: "PagerDuty's instructions"; clicked => { root.fix(); } }
+                Btn { label: root.t.waiting ? "Checking…" : "Connect"; primary: true; opacity: root.client != "" && !root.t.waiting ? 1 : 0.5; clicked => { if (root.client != "" && !root.t.waiting) { root.connect(root.client); } } }
+                Btn { label: "How to make a key"; clicked => { root.fix(); } }
             }
         }
         if root.t.connected: HorizontalLayout { padding-top: 6px; alignment: start; Btn { label: "Disconnect"; clicked => { root.disconnect(); } } }
@@ -398,6 +378,9 @@ component DoneDialog inherits Rectangle {
     callback cancel;
     property <int> chosen: 0;
     property <int> picked: -1;
+    property <string> picked-name;
+    in property <[PickRow]> matches;
+    callback search(int, string);
     property <DoneChoice> now: root.choices[root.chosen];
     property <bool> complete: (!root.now.needs-comment || comment.text != "") && (root.now.pick == "" || root.picked >= 0);
     background: Look.dark ? #000000a0 : #00000060;
@@ -412,14 +395,28 @@ component DoneDialog inherits Rectangle {
             Text { text: root.task; font-size: 13px; color: Look.soft; wrap: word-wrap; }
             if root.choices.length > 1: HorizontalLayout {
                 spacing: 6px; alignment: start;
-                for c[i] in root.choices: Btn { label: c.label; primary: i == root.chosen; clicked => { root.chosen = i; root.picked = -1; } }
+                for c[i] in root.choices: Btn { label: c.label; primary: i == root.chosen; clicked => { root.chosen = i; root.picked = -1; root.search(i, ""); } }
             }
             if root.now.pick != "": VerticalLayout {
                 spacing: 6px;
                 Text { text: root.now.pick; font-size: 13px; font-weight: 600; color: Look.ink; }
-                ComboBox {
-                    height: 40px; model: root.now.options; current-index: root.picked;
-                    selected => { root.picked = self.current-index; }
+                if root.picked >= 0: Focusable {
+                    height: 40px; border-radius: 5px; background: Look.raised; label: root.picked-name + ", choose someone else";
+                    clicked => { root.picked = -1; root.search(root.chosen, ""); }
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px;
+                        Text { horizontal-stretch: 1; text: root.picked-name; font-size: 14px; font-weight: 600; color: Look.ink; vertical-alignment: center; overflow: elide; }
+                        Text { text: "Change"; font-size: 13px; color: Look.blue; vertical-alignment: center; }
+                    }
+                }
+                if root.picked < 0: LineEdit { height: 40px; font-size: 13px; placeholder-text: "Search"; edited(text) => { root.search(root.chosen, text); } }
+                if root.picked < 0: VerticalLayout {
+                    for m in root.matches: Focusable {
+                        height: 34px; border-radius: 4px; label: m.name;
+                        background: self.hover ? Look.rule : transparent;
+                        clicked => { root.picked = m.index; root.picked-name = m.name; }
+                        Text { x: 12px; width: parent.width - 24px; text: m.name; font-size: 14px; color: Look.ink; overflow: elide; }
+                    }
                 }
             }
             VerticalLayout {
@@ -550,11 +547,8 @@ export component Main inherits Window {
     callback enable-tool(string, bool);
     in-out property <string> pd-client;
     in-out property <bool> pd-unfolded;
-    in property <[string]> pd-regions;
-    in property <int> pd-region;
     callback pd-connect(string);
     callback pd-disconnect;
-    callback pd-pick-region(int);
     callback refresh;
     callback dismiss;
     /// The question about finishing a task is on screen.
@@ -565,6 +559,8 @@ export component Main inherits Window {
     in property <bool> ask-busy;
     in property <string> ask-problem;
     callback answer-done(int, string, int);
+    in property <[PickRow]> ask-matches;
+    callback search-ask(int, string);
 
     title: "Notifier";
     icon: @image-url("icon.svg");
@@ -672,7 +668,7 @@ export component Main inherits Window {
                             font-size: 13px; color: Look.soft; wrap: word-wrap;
                         }
                         for b in root.section == 2 ? root.boards : []: BoardCard { b: b; stages: root.stages; pick(status, i) => { root.set-stage(b.project, status, i); } }
-                        for t in root.section == 0 ? root.tools : []: ToolCard { t: t; fix => { root.fix-tool(t.name); } enable(on) => { root.enable-tool(t.name, on); } client <=> root.pd-client; unfolded <=> root.pd-unfolded; regions: root.pd-regions; region: root.pd-region; connect(id) => { root.pd-connect(id); } disconnect => { root.pd-disconnect(); } pick-region(i) => { root.pd-pick-region(i); } }
+                        for t in root.section == 0 ? root.tools : []: ToolCard { t: t; fix => { root.fix-tool(t.name); } enable(on) => { root.enable-tool(t.name, on); } client <=> root.pd-client; unfolded <=> root.pd-unfolded; connect(id) => { root.pd-connect(id); } disconnect => { root.pd-disconnect(); } }
                         if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
                         if root.first-run: HorizontalLayout { alignment: start; Btn { label: root.ready ? "Go to my tasks" : "Skip for now"; primary: root.ready; clicked => { root.show-setup(false); } } }
                     }
@@ -727,6 +723,7 @@ export component Main inherits Window {
     if root.asking: DoneDialog {
         title: root.ask-title; task: root.ask-task; choices: root.ask-choices; busy: root.ask-busy; problem: root.ask-problem;
         answer(choice, comment, pick) => { root.answer-done(choice, comment, pick); }
+        matches: root.ask-matches; search(choice, text) => { root.search-ask(choice, text); }
         cancel => { root.asking = false; }
     }
     Rectangle { border-width: 1px; border-color: Look.track; }

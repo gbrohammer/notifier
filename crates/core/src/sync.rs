@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::derive;
 use crate::github::{GitHub, Item};
 use crate::model::Fresh;
+use crate::pagerduty;
 use crate::store::Store;
 use crate::tickets;
 use anyhow::Result;
@@ -74,6 +75,44 @@ pub fn github(store: &mut Store, config: &Config) -> Result<Outcome> {
     }
     store.set_state("github_last_sync", &now.to_string())?;
     Ok(Outcome { first, fresh })
+}
+
+/// Read PagerDuty once and save what changed. None when the key is missing.
+pub fn pagerduty(store: &mut Store) -> Result<Option<Outcome>> {
+    let now = crate::now();
+    let Some(api) = pagerduty::Api::open(store)? else { return Ok(None) };
+    let found = api.incidents()?;
+    let first = store.state("pagerduty_first_sync")?.is_none();
+    let fresh = take_incidents(store, &found, first, now)?;
+    // Only needed to reassign, so a problem here is no reason to stop.
+    if let Err(e) = pagerduty::learn_people(store, &api, now) {
+        eprintln!("PagerDuty: reading the names of colleagues: {e:#}");
+    }
+    if first {
+        store.set_state("pagerduty_first_sync", &now.to_string())?;
+    }
+    Ok(Some(Outcome { first, fresh }))
+}
+
+fn take_incidents(store: &mut Store, found: &[pagerduty::Incident], first: bool, now: i64) -> Result<Vec<Fresh>> {
+    let mut fresh = vec![];
+    for i in found {
+        let item = i.item();
+        fresh.extend(store.apply(&item, false, &[i.event()], &[], first, now)?);
+        if !i.service.is_empty() {
+            let (name, summary) = pagerduty::group(&i.service_name);
+            store.group_item(&item.node_id, &format!("pd:{}", i.service), &name, &summary)?;
+        }
+    }
+    // Resolved, or given to someone else.
+    for node_id in store.open_items("pd:")? {
+        if !found.iter().any(|i| i.item().node_id == node_id) {
+            let key = node_id.trim_start_matches("pd:").to_string();
+            let gone = Item { node_id, key, link: Some(pagerduty::LINK), ..Item::default() };
+            fresh.extend(store.apply(&gone, false, &[], &[], first, now)?);
+        }
+    }
+    Ok(fresh)
 }
 
 /// Boards are read again after this long, or when a status turns up that is not known.
@@ -253,6 +292,35 @@ fn read_boards(store: &Store, config: &Config, tickets: &[Ticket], claude: bool,
 mod tests {
     use super::*;
     use crate::boards::Sprint;
+
+    #[test]
+    fn incidents_come_go_and_come_back() {
+        use crate::groups::Proposal;
+        use crate::model::{Kind, Status};
+        let incident = |id: &str, service: &str| pagerduty::Incident { id: id.into(), title: format!("Alarm {id}"), url: "https://x".into(), urgent: true, service: service.into(), service_name: format!("Service {service}"), changed: String::new(), at: 5 };
+        let (a, b, c) = (incident("P1", "S1"), incident("P2", "S1"), incident("P3", "S2"));
+        let mut s = Store::in_memory().unwrap();
+        let fresh = take_incidents(&mut s, &[a.clone(), b.clone(), c.clone()], false, 10).unwrap();
+        assert_eq!(fresh.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::Incident; 3]);
+        let group = |s: &Store, id| s.task(id).unwrap().group_id;
+        assert!(group(&s, 1).is_some() && group(&s, 1) == group(&s, 2) && group(&s, 1) != group(&s, 3));
+        // Claude's groups leave them alone.
+        let typed: Vec<i64> = ["x", "y"].iter().map(|t| s.add_task(t, None, 10).unwrap()).collect();
+        s.set_groups(&[Proposal { group: 0, name: "Mine".into(), summary: "s".into(), tasks: typed }]).unwrap();
+        s.set_groups(&[]).unwrap();
+        assert_eq!(s.groups().unwrap().iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Service S1", "Service S2"]);
+        assert!(group(&s, 1).is_some());
+        // Ticked off here, and still in PagerDuty's list for a moment.
+        s.set_status(1, Status::Done, 11).unwrap();
+        assert!(take_incidents(&mut s, &[a.clone(), b.clone(), c.clone()], false, 12).unwrap().is_empty());
+        // One is gone from the list, and closes; another was ticked off, which is no news.
+        let fresh = take_incidents(&mut s, std::slice::from_ref(&c), false, 13).unwrap();
+        assert_eq!(fresh.iter().map(|f| (f.task_id, f.kind)).collect::<Vec<_>>(), [(2, Kind::Closed)]);
+        // Triggered again.
+        let fresh = take_incidents(&mut s, &[a, c], false, 14).unwrap();
+        assert_eq!(fresh.iter().map(|f| (f.task_id, f.kind)).collect::<Vec<_>>(), [(1, Kind::Incident)]);
+        assert_eq!(s.task(1).unwrap().status, Status::Todo);
+    }
 
     #[test]
     fn only_current_tickets_become_tasks() {

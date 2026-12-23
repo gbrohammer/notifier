@@ -6,9 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-base64 = "0.23"
 directories.workspace = true
-getrandom = "0.4"
 jiff.workspace = true
 keyring = "4"
 rusqlite.workspace = true

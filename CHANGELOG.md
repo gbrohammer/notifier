@@ -5,7 +5,8 @@ Each version needs a section here. The pipeline shows it on the GitHub release, 
 ## 0.1.3
 
 - After an update, a "What's new" button shows what changed. It is also under Settings > General.
-- Marking a task as done can first ask how to finish it, for services that support this.
+- PagerDuty: the incidents assigned to you appear as tasks, grouped by service. Connect it with your own API key under Settings > Tools.
+- Done on an incident asks for a comment and then resolves it, or reassigns it to someone else.
 
 ## 0.1.2
 

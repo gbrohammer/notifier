@@ -6,6 +6,8 @@ pub enum Kind {
     Mention,
     ReviewRequested,
     Assigned,
+    /// Something is broken in production and assigned to the user.
+    Incident,
     BuildFailed,
     /// Something keeps a pull request from being merged.
     Blocked,
@@ -22,11 +24,12 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 13] = [
+    pub const ALL: [Kind; 14] = [
         Kind::Question,
         Kind::Mention,
         Kind::ReviewRequested,
         Kind::Assigned,
+        Kind::Incident,
         Kind::BuildFailed,
         Kind::Blocked,
         Kind::ChangesRequested,
@@ -44,6 +47,7 @@ impl Kind {
             Kind::Mention => "mention",
             Kind::ReviewRequested => "review_requested",
             Kind::Assigned => "assigned",
+            Kind::Incident => "incident",
             Kind::BuildFailed => "build_failed",
             Kind::Blocked => "blocked",
             Kind::ChangesRequested => "changes_requested",
@@ -66,6 +70,7 @@ impl Kind {
             Kind::Mention => "Mention",
             Kind::ReviewRequested => "Review",
             Kind::Assigned => "Assigned",
+            Kind::Incident => "Incident",
             Kind::BuildFailed => "Build",
             Kind::Blocked => "Blocked",
             Kind::ChangesRequested => "Changes",
@@ -86,6 +91,7 @@ impl Kind {
                 | Kind::Mention
                 | Kind::ReviewRequested
                 | Kind::Assigned
+                | Kind::Incident
                 | Kind::BuildFailed
                 | Kind::Blocked
                 | Kind::ChangesRequested
@@ -94,7 +100,7 @@ impl Kind {
 
     /// True for conditions that hold or stop holding, as opposed to one-off events.
     pub fn is_state(self) -> bool {
-        matches!(self, Kind::ReviewRequested | Kind::Assigned | Kind::BuildFailed | Kind::Blocked)
+        matches!(self, Kind::ReviewRequested | Kind::Assigned | Kind::Incident | Kind::BuildFailed | Kind::Blocked)
     }
 }
 

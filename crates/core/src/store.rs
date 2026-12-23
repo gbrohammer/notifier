@@ -864,7 +864,9 @@ impl Store {
     /// took out of a group stay out.
     pub fn set_groups(&mut self, groups: &[Proposal]) -> Result<()> {
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("UPDATE tasks SET group_id = NULL WHERE status <> 'done'", [])?;
+        // Groups that come from a service are not Claude's to change.
+        const FIXED: &str = "SELECT CAST(value AS INTEGER) FROM sync_state WHERE name LIKE 'group:%'";
+        tx.execute(&format!("UPDATE tasks SET group_id = NULL WHERE status <> 'done' AND group_id NOT IN ({FIXED})"), [])?;
         let mut kept = vec![];
         for g in groups {
             let known = tx.execute("UPDATE groups SET name = ?2, summary = ?3 WHERE id = ?1", params![g.group, g.name, g.summary])?;
@@ -879,9 +881,45 @@ impl Store {
             }
             kept.push(id.to_string());
         }
-        tx.execute(&format!("DELETE FROM groups WHERE id NOT IN ({})", kept.join(",")), [])?;
+        tx.execute(&format!("DELETE FROM groups WHERE id NOT IN ({}) AND id NOT IN ({FIXED})", kept.join(",")), [])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Groups that a service decides, not Claude.
+    pub fn fixed_groups(&self) -> Result<Vec<i64>> {
+        let mut q = self.db.prepare("SELECT CAST(value AS INTEGER) FROM sync_state WHERE name LIKE 'group:%'")?;
+        Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Put the task of an item in a group that belongs to a service, such as `pd:P123`.
+    pub fn group_item(&mut self, node_id: &str, key: &str, name: &str, summary: &str) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key = format!("group:{key}");
+        let known: Option<i64> = tx
+            .query_row("SELECT groups.id FROM groups JOIN sync_state ON groups.id = CAST(value AS INTEGER) WHERE sync_state.name = ?1", [&key], |r| r.get(0))
+            .optional()?;
+        let id = match known {
+            Some(id) => id,
+            None => {
+                tx.execute("INSERT INTO groups (name, summary) VALUES (?1, ?2)", [name, summary])?;
+                let id = tx.last_insert_rowid();
+                tx.execute("INSERT OR REPLACE INTO sync_state VALUES (?1, ?2)", params![key, id.to_string()])?;
+                id
+            }
+        };
+        tx.execute("UPDATE groups SET name = ?2 WHERE id = ?1 AND name <> ?2", params![id, name])?;
+        tx.execute(
+            "UPDATE tasks SET group_id = ?2 WHERE id = (SELECT task_id FROM items WHERE node_id = ?1) AND group_fixed = 0 AND group_id IS NOT ?2",
+            params![node_id, id],
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    /// Items of one service that were open the last time.
+    pub fn open_items(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut q = self.db.prepare("SELECT node_id FROM items WHERE open = 1 AND substr(node_id, 1, length(?1)) = ?1")?;
+        Ok(q.query_map([prefix], |r| r.get(0))?.collect::<Result<_, _>>()?)
     }
 
     pub fn leave_group(&self, id: i64) -> Result<()> {
@@ -892,6 +930,7 @@ impl Store {
     pub fn dissolve_group(&self, group: i64) -> Result<()> {
         self.db.execute("UPDATE tasks SET group_id = NULL, group_fixed = 1 WHERE group_id = ?1", [group])?;
         self.db.execute("DELETE FROM groups WHERE id = ?1", [group])?;
+        self.db.execute("DELETE FROM sync_state WHERE name LIKE 'group:%' AND value = ?1", [group.to_string()])?;
         Ok(())
     }
 

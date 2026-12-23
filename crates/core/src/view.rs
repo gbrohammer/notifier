@@ -14,7 +14,7 @@ pub enum Tone {
 /// Number of new events and how urgent they are. None when nothing is new.
 pub fn badge(events: &[StoredEvent]) -> Option<(usize, Tone)> {
     let new: Vec<Kind> = events.iter().filter(|e| !e.read && !e.resolved).map(|e| e.kind).collect();
-    let tone = if new.contains(&Kind::BuildFailed) {
+    let tone = if new.contains(&Kind::BuildFailed) || new.contains(&Kind::Incident) {
         Tone::Broken
     } else if new.iter().any(|k| k.needs_you()) {
         Tone::NeedsYou
@@ -37,7 +37,9 @@ pub fn category(task: &Task, events: &[StoredEvent]) -> Category {
     let over = task.status == Status::Done;
     if open(Kind::Mention) {
         Category::Reply
-    } else if task.mine && !over && (open(Kind::BuildFailed) || open(Kind::Blocked) || open(Kind::ChangesRequested)) {
+    } else if events.iter().any(|e| e.kind == Kind::Incident)
+        || task.mine && !over && (open(Kind::BuildFailed) || open(Kind::Blocked) || open(Kind::ChangesRequested))
+    {
         Category::Fix
     } else if task.mine && !over && task.ready {
         Category::Merge
@@ -64,7 +66,7 @@ pub fn line(task: &Task, events: &[StoredEvent]) -> Option<String> {
         return Some(format!("Due {}", when::show(due)));
     }
     let open = |e: &&StoredEvent| !e.resolved;
-    [Kind::Question, Kind::Mention, Kind::BuildFailed, Kind::Blocked, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
+    [Kind::Question, Kind::Mention, Kind::Incident, Kind::BuildFailed, Kind::Blocked, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
         .into_iter()
         .find_map(|k| events.iter().filter(open).find(|e| e.kind == k))
         .map(|e| e.text.clone())

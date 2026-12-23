@@ -60,6 +60,10 @@ pub fn update(store: &mut Store, config: &Config) -> Result<()> {
     let mut allowed = HashSet::new();
     for t in open.iter().filter(|t| !t.group_fixed).take(MAX_TASKS) {
         let links = store.links(t.id)?;
+        // Grouped by service already.
+        if links.iter().any(|l| l.kind == crate::pagerduty::LINK) {
+            continue;
+        }
         let refs = |kind: &str| -> Vec<String> {
             links.iter().filter(|l| l.kind == kind).map(|l| l.reference.clone()).collect()
         };

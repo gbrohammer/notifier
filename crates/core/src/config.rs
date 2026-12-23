@@ -41,7 +41,7 @@ impl Default for Config {
             reminder_hours: 4,
             team_reviews: false,
             review_max_people: 2,
-            popups: ["mention", "review_requested", "assigned", "build_failed"]
+            popups: ["mention", "review_requested", "assigned", "incident", "build_failed"]
                 .map(String::from)
                 .to_vec(),
             toasts: true,
