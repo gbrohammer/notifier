@@ -1,6 +1,6 @@
 //! What the command-line tool and the window show about a task.
 
-use crate::model::{Kind, Status, StoredEvent, Task};
+use crate::model::{Category, Kind, Status, StoredEvent, Task};
 use crate::when;
 
 /// Colour of the badge: the most urgent thing among the new events.
@@ -26,6 +26,34 @@ pub fn badge(events: &[StoredEvent]) -> Option<(usize, Tone)> {
 
 pub fn needs_you(task: &Task, events: &[StoredEvent]) -> bool {
     task.status != Status::Done && events.iter().any(|e| !e.resolved && e.kind.needs_you())
+}
+
+/// The user's choice, or else what the task asks for next.
+pub fn category(task: &Task, events: &[StoredEvent]) -> Category {
+    if let Some(c) = task.category {
+        return c;
+    }
+    let open = |k: Kind| events.iter().any(|e| !e.resolved && e.kind == k);
+    let over = task.status == Status::Done;
+    if open(Kind::Mention) {
+        Category::Reply
+    } else if task.mine && !over && (open(Kind::BuildFailed) || open(Kind::ChangesRequested)) {
+        Category::Fix
+    } else if task.mine && !over && task.ready {
+        Category::Merge
+    } else if task.mine {
+        Category::Coding
+    } else if events.iter().any(|e| e.kind == Kind::ReviewRequested) {
+        Category::Review
+    } else if task.status == Status::InProgress {
+        Category::Coding
+    } else if events.iter().any(|e| e.kind == Kind::Assigned) {
+        Category::Ticket
+    } else if events.iter().any(|e| e.kind == Kind::Mention) {
+        Category::Reply
+    } else {
+        Category::Task
+    }
 }
 
 /// The most useful single line about a task.
@@ -77,6 +105,26 @@ pub fn headline(needs: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn category_follows_a_pull_request() {
+        let e = |kind, resolved| StoredEvent { kind, text: String::new(), url: String::new(), at: 0, read: true, resolved };
+        let mut t = Task { id: 1, title: String::new(), status: Status::InProgress, due_at: None, snoozed_until: None, category: None, mine: true, ready: false };
+        assert_eq!(category(&t, &[]), Category::Coding);
+        assert_eq!(category(&t, &[e(Kind::BuildFailed, false)]), Category::Fix);
+        assert_eq!(category(&t, &[e(Kind::BuildFailed, true)]), Category::Coding);
+        t.ready = true;
+        assert_eq!(category(&t, &[e(Kind::BuildFailed, true), e(Kind::Approved, false)]), Category::Merge);
+        assert_eq!(category(&t, &[e(Kind::Mention, false)]), Category::Reply);
+        t.status = Status::Done;
+        assert_eq!(category(&t, &[]), Category::Coding);
+        t = Task { mine: false, ready: false, status: Status::Todo, ..t };
+        assert_eq!(category(&t, &[]), Category::Task);
+        assert_eq!(category(&t, &[e(Kind::ReviewRequested, true)]), Category::Review);
+        assert_eq!(category(&t, &[e(Kind::Assigned, false)]), Category::Ticket);
+        t.category = Some(Category::Testing);
+        assert_eq!(category(&t, &[e(Kind::Mention, false)]), Category::Testing);
+    }
 
     fn event(kind: Kind, text: &str, read: bool, resolved: bool) -> StoredEvent {
         StoredEvent { kind, text: text.into(), url: String::new(), at: 0, read, resolved }

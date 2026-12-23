@@ -6,9 +6,9 @@ mod show;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use notifier_core::config::Config;
-use notifier_core::model::Status;
+use notifier_core::model::{Category, Status};
 use notifier_core::store::Store;
-use notifier_core::{autostart, now, open_url, sync, tickets, tools, when};
+use notifier_core::{autostart, now, open_url, sync, tickets, tools, view, when};
 use std::process::Command;
 
 /// Your tasks, mentions and reviews in one list.
@@ -50,6 +50,12 @@ enum Cmd {
     },
     /// Hide until later, such as 3h, tomorrow, "monday 9:30", or "change" for until something changes
     Snooze { id: i64, until: Vec<String> },
+    /// Say what kind of work a task is
+    Type {
+        id: i64,
+        /// task, reply, review, coding, fix, merge, testing or ticket; "auto" to let it follow the task
+        category: String,
+    },
     /// Open the task's page in the browser
     Open { id: i64 },
     /// Link a ticket key or a web page
@@ -153,6 +159,14 @@ fn main() -> Result<()> {
             let until = if text == "change" { when::UNTIL_CHANGE } else { when::parse_local(&text)? };
             let t = store.snooze(id, until)?;
             println!("{} is hidden until {}", t.title, when::show(until));
+        }
+        Cmd::Type { id, category } => {
+            let chosen = Category::parse(&category.to_lowercase());
+            if chosen.is_none() && category != "auto" {
+                bail!("\"{category}\" is not a type; see: notifier type --help");
+            }
+            let t = store.set_category(id, chosen)?;
+            println!("{}: {}", view::category(&t, &store.events(id)?).label(), t.title);
         }
         Cmd::Open { id } => {
             store.task(id)?;

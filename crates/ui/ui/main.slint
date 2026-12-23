@@ -3,7 +3,7 @@ import { LineEdit, ScrollView, Switch, Palette, AboutSlint } from "std-widgets.s
 export struct EventRow { kind: string, text: string, when: string, url: string, tone: int, new: bool }
 export struct LinkRow { name: string, url: string }
 export struct TaskRow {
-    id: int, title: string, line: string, status: string,
+    id: int, title: string, line: string, status: string, category: int,
     badge: int, tone: int, progress: int,
     open: bool, done: bool, started: bool, page: string,
     needs: [EventRow], updates: [EventRow], links: [LinkRow],
@@ -60,28 +60,59 @@ component Btn inherits Focusable {
     }
 }
 
+component Menu inherits PopupWindow {
+    in property <[string]> choices;
+    callback picked(int);
+    width: 210px; height: root.choices.length * 36px + 8px;
+    Rectangle {
+        background: Look.ground; border-width: 1px; border-color: Look.track; border-radius: 6px;
+        VerticalLayout {
+            padding: 4px;
+            for c[i] in root.choices: Focusable {
+                height: 36px; label: c; border-radius: 4px;
+                background: self.hover ? Look.rule : transparent;
+                clicked => { root.picked(i); }
+                Text { x: 12px; text: c; font-size: 14px; color: Look.ink; }
+            }
+        }
+    }
+}
+
 component SnoozeButton inherits Btn {
     in property <[string]> choices;
     callback picked(int);
     label: "Snooze…";
     clicked => { menu.show(); }
-    menu := PopupWindow {
-        // Above the button, so that it stays inside the window for the last task.
-        x: 0; y: -self.height - 4px;
-        width: 210px; height: root.choices.length * 40px + 8px;
-        Rectangle {
-            background: Look.ground; border-width: 1px; border-color: Look.track; border-radius: 6px;
-            VerticalLayout {
-                padding: 4px;
-                for c[i] in root.choices: Focusable {
-                    height: 40px; label: c; border-radius: 4px;
-                    background: self.hover ? Look.rule : transparent;
-                    clicked => { root.picked(i); }
-                    Text { x: 12px; text: c; font-size: 14px; color: Look.ink; }
-                }
-            }
-        }
+    // Above the button, so that it stays inside the window for the last task.
+    menu := Menu { x: 0; y: -self.height - 4px; choices: root.choices; picked(i) => { root.picked(i); } }
+}
+
+/// Icon for the kind of work. A click changes it.
+component CategoryButton inherits Focusable {
+    in property <int> category;
+    in property <[string]> choices;
+    callback picked(int);
+    // In the order of Category::ALL.
+    property <[string]> icons: [
+        "M12 3 A9 9 0 1 1 11.99 3 M8 12.3 L11 15.3 L16 9.3",
+        "M4 5 H20 V16 H11 L7 20 V16 H4 Z M8 9 H16 M8 12.300 H13",
+        "M6 8.5 A2.5 2.5 0 1 1 6.01 8.5 M6 20.500 A2.5 2.5 0 1 1 6.01 20.500 M18 20.500 A2.5 2.5 0 1 1 18.01 20.500 M6 8.5 V15.500 M18 15.500 V9 A3 3 0 0 0 15 6 H12 M14.500 3 L11.500 6 L14.500 9",
+        "M8 7 L3 12 L8 17 M16 7 L21 12 L16 17 M13.500 5 L10.500 19",
+        "M12 4 L21.500 20 H2.500 Z M12 10 V14.500 M12 17 V17.400",
+        "M6 8.5 A2.5 2.5 0 1 1 6.01 8.5 M6 20.500 A2.5 2.5 0 1 1 6.01 20.500 M18 14.500 A2.5 2.5 0 1 1 18.01 14.500 M6 8.5 V15.500 M6 8.5 A6 4 0 0 0 12 12 H15.500",
+        "M9 3 H15 M10 3 V9 L4.500 18.500 A1.7 1.7 0 0 0 6 21 H18 A1.7 1.7 0 0 0 19.500 18.500 L14 9 V3 M7.500 15 H16.500",
+        "M3 7 H21 V10 A2 2 0 0 0 21 14 V17 H3 V14 A2 2 0 0 0 3 10 Z M14.500 7 V9 M14.500 11 V13 M14.500 15 V17",
+    ];
+    label: root.choices[root.category] + ", change type";
+    width: 32px; height: 32px; border-radius: 6px;
+    background: self.hover ? Look.rule : transparent;
+    clicked => { menu.show(); }
+    Path {
+        width: 22px; height: 22px; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.category == 4 ? Look.red : root.category == 5 ? Look.green : Look.soft; stroke-width: 1.6px;
+        commands: root.icons[root.category];
     }
+    menu := Menu { x: 0; y: root.height + 2px; choices: root.choices; picked(i) => { root.picked(i); } }
 }
 
 component Event inherits Focusable {
@@ -101,7 +132,9 @@ component Heading inherits Text { font-size: 13px; font-weight: 700; color: Look
 component Task inherits Rectangle {
     in property <TaskRow> t;
     in property <[string]> snooze-choices;
+    in property <[string]> categories;
     callback snooze(int);
+    callback categorise(int);
     callback toggle; callback act(string); callback visit(string);
     background: t.open ? Look.raised : head.hover ? Look.raised : transparent;
     VerticalLayout {
@@ -110,7 +143,8 @@ component Task inherits Rectangle {
             label: root.t.title + ". " + root.t.line + (root.t.badge > 0 ? ". " + root.t.badge + " new" : "");
             clicked => { root.toggle(); }
             HorizontalLayout {
-                padding: 12px; padding-left: 20px; padding-right: 20px; spacing: 14px;
+                padding: 12px; padding-left: 14px; padding-right: 20px; spacing: 10px;
+                VerticalLayout { alignment: center; CategoryButton { category: root.t.category; choices: root.categories; picked(i) => { root.categorise(i); } } }
                 VerticalLayout {
                     horizontal-stretch: 1; spacing: 3px; alignment: center;
                     Text { text: root.t.title; font-size: 15px; font-weight: 600; color: Look.ink; wrap: word-wrap; }
@@ -134,7 +168,7 @@ component Task inherits Rectangle {
             }
         }
         if root.t.open: VerticalLayout {
-            padding-left: 20px; padding-right: 20px; padding-bottom: 18px; spacing: 14px;
+            padding-left: 56px; padding-right: 20px; padding-bottom: 18px; spacing: 14px;
             Text { text: root.t.status; font-size: 13px; color: Look.soft; }
             if root.t.needs.length > 0: VerticalLayout {
                 Heading { text: "Needs you"; }
@@ -263,6 +297,9 @@ export component Main inherits Window {
     callback toggle(int);
     in property <[string]> snooze-choices;
     callback snooze(int, int);
+    /// The last choice is to let the type follow the task.
+    in property <[string]> categories;
+    callback categorise(int, int);
     callback act(int, string);
     callback visit(int, string);
     callback toggle-done;
@@ -381,6 +418,8 @@ export component Main inherits Window {
                         t: t;
                         snooze-choices: root.snooze-choices;
                         snooze(i) => { root.snooze(t.id, i); }
+                        categories: root.categories;
+                        categorise(i) => { root.categorise(t.id, i); }
                         toggle => { root.toggle(t.id); }
                         act(what) => { root.act(t.id, what); }
                         visit(url) => { root.visit(t.id, url); }

@@ -14,7 +14,7 @@ query($ids: [ID!]!) { nodes(ids: $ids) {
     author { login __typename } repository { nameWithOwner }
     assignees(first: 20) { nodes { login } }
     comments(last: 30) { nodes { ...C } } }
-  ... on PullRequest { number title url state body createdAt updatedAt headRefName
+  ... on PullRequest { number title url state body createdAt updatedAt headRefName mergeStateStatus reviewDecision isDraft
     author { login __typename } repository { nameWithOwner }
     assignees(first: 20) { nodes { login } }
     comments(last: 30) { nodes { ...C } }
@@ -67,6 +67,8 @@ pub struct Item {
     pub url: String,
     pub open: bool,
     pub merged: bool,
+    /// Approved, checks passed and no conflicts.
+    pub ready: bool,
     pub body: String,
     pub author: String,
     pub author_is_bot: bool,
@@ -263,6 +265,10 @@ pub fn parse_item(n: &Value) -> Option<Item> {
         url: text(&n["url"]),
         open: n["state"] == "OPEN",
         merged: n["state"] == "MERGED",
+        ready: n["state"] == "OPEN"
+            && n["isDraft"] == false
+            && n["reviewDecision"] == "APPROVED"
+            && n["mergeStateStatus"] == "CLEAN",
         body: text(&n["body"]),
         author: text(&n["author"]["login"]),
         author_is_bot: n["author"]["__typename"] == "Bot",

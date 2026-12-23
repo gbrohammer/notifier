@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod autostart;
+pub mod boards;
 pub mod config;
 pub mod derive;
 pub mod github;

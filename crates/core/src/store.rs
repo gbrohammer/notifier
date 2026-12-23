@@ -80,6 +80,13 @@ CREATE TABLE tools (
 DELETE FROM tasks WHERE id IN (SELECT task_id FROM events WHERE kind = 'sign_in');
 ";
 
+const SCHEMA_3: &str = "
+ALTER TABLE tasks ADD COLUMN category TEXT;
+ALTER TABLE tasks ADD COLUMN mine INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN ready INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE items ADD COLUMN open INTEGER;
+";
+
 pub struct Store {
     db: Connection,
 }
@@ -91,6 +98,9 @@ fn read_task(r: &Row) -> rusqlite::Result<Task> {
         status: Status::parse(&r.get::<_, String>("status")?),
         due_at: r.get("due_at")?,
         snoozed_until: r.get("snoozed_until")?,
+        category: r.get::<_, Option<String>>("category")?.and_then(|c| Category::parse(&c)),
+        mine: r.get("mine")?,
+        ready: r.get("ready")?,
     })
 }
 
@@ -119,13 +129,16 @@ impl Store {
         db.pragma_update(None, "cache_size", -512)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 2, "the database was made by a newer version of notifier");
+        ensure!(version <= 3, "the database was made by a newer version of notifier");
         if version < 1 {
             tx.execute_batch(SCHEMA_1)?;
         }
         if version < 2 {
             tx.execute_batch(SCHEMA_2)?;
-            tx.pragma_update(None, "user_version", 2)?;
+        }
+        if version < 3 {
+            tx.execute_batch(SCHEMA_3)?;
+            tx.pragma_update(None, "user_version", 3)?;
         }
         tx.commit()?;
         Ok(Store { db })
@@ -201,16 +214,24 @@ impl Store {
             }
             None => None,
         };
+        let was_open: Option<bool> = tx
+            .query_row("SELECT open FROM items WHERE node_id = ?1", [&item.node_id], |r| r.get(0))
+            .optional()?
+            .flatten();
         tx.execute(
-            "INSERT INTO items VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (node_id) DO UPDATE SET updated_at = ?2, task_id = ?3, seen_at = ?4",
-            params![item.node_id, item.updated_at, task_id, now],
+            "INSERT INTO items (node_id, updated_at, task_id, seen_at, open) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (node_id) DO UPDATE SET updated_at = ?2, task_id = ?3, seen_at = ?4, open = ?5",
+            params![item.node_id, item.updated_at, task_id, now, item.open],
         )?;
         let Some(task_id) = task_id else {
             tx.commit()?;
             return Ok(vec![]);
         };
         add_link(&tx, task_id, link_kind, &item.key, &item.url)?;
+        tx.execute(
+            "UPDATE tasks SET mine = ?2, ready = ?3 WHERE id = ?1 AND (mine <> ?2 OR ready <> ?3)",
+            params![task_id, mine, mine && item.ready],
+        )?;
         for t in tickets {
             add_link(&tx, task_id, "ticket", t, "")?;
         }
@@ -281,7 +302,13 @@ impl Store {
             [task_id],
             |r| r.get(0),
         )?;
-        if done && fresh.iter().any(|f| f.kind.needs_you()) {
+        // Work the user ticked off comes back when it asks for them again, or when their closed
+        // pull request is reopened.
+        let reopened = own_open && was_open == Some(false);
+        if done && reopened && fresh.is_empty() {
+            fresh.push(news(Kind::Created, "Reopened", &item.url));
+        }
+        if done && (reopened || fresh.iter().any(|f| f.kind.needs_you())) {
             let back = if own_open { Status::InProgress } else { Status::Todo };
             set_status(&tx, task_id, back, now)?;
         } else if !done && waiting == 0 && !own_open {
@@ -449,6 +476,13 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        self.task(id)
+    }
+
+    /// Set the kind of work by hand, or let it follow the task again.
+    pub fn set_category(&self, id: i64, category: Option<Category>) -> Result<Task> {
+        self.task(id)?;
+        self.db.execute("UPDATE tasks SET category = ?2 WHERE id = ?1", params![id, category.map(Category::as_str)])?;
         self.task(id)
     }
 
@@ -728,6 +762,46 @@ mod tests {
         let s = Store::setup(db).unwrap();
         assert_eq!(s.tasks().unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [2]);
         assert_eq!(s.events(2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn done_tasks_come_back() {
+        let mut s = Store::in_memory().unwrap();
+        let done = |s: &mut Store| {
+            s.set_status(1, Status::Done, NOW).unwrap();
+        };
+        // A new mention.
+        let first = event("m1", Kind::Mention);
+        s.apply(&item(1), false, std::slice::from_ref(&first), &[], false, NOW).unwrap();
+        done(&mut s);
+        s.apply(&item(1), false, std::slice::from_ref(&first), &[], false, NOW).unwrap();
+        assert_eq!(status(&s), Status::Done);
+        s.apply(&item(1), false, &[first.clone(), event("m2", Kind::Mention)], &[], false, NOW).unwrap();
+        assert_eq!(status(&s), Status::Todo);
+        // A review, then the same review asked for again.
+        let review = event("r", Kind::ReviewRequested);
+        s.apply(&item(1), false, std::slice::from_ref(&review), &[], false, NOW).unwrap();
+        done(&mut s);
+        s.apply(&item(1), false, &[], &[], false, NOW).unwrap();
+        assert_eq!(status(&s), Status::Done);
+        s.apply(&item(1), false, &[review], &[], false, NOW).unwrap();
+        assert_eq!(status(&s), Status::Todo);
+
+        // An own pull request: changes requested, a build that fails anew, and reopening.
+        let mut s = Store::in_memory().unwrap();
+        let (open, closed) = (item(1), Item { open: false, ..item(1) });
+        s.apply(&open, true, &[], &[], false, NOW).unwrap();
+        for kind in [Kind::ChangesRequested, Kind::BuildFailed] {
+            done(&mut s);
+            s.apply(&open, true, &[], &[], false, NOW).unwrap();
+            assert_eq!(status(&s), Status::Done);
+            s.apply(&open, true, &[event(kind.as_str(), kind)], &[], false, NOW).unwrap();
+            assert_eq!(status(&s), Status::InProgress);
+        }
+        s.apply(&closed, true, &[], &[], false, NOW).unwrap();
+        assert_eq!(status(&s), Status::Done);
+        let news = s.apply(&open, true, &[], &[], false, NOW).unwrap();
+        assert_eq!((status(&s), news.len()), (Status::InProgress, 1));
     }
 
     #[test]

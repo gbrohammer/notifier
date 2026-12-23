@@ -1,7 +1,7 @@
 //! The task window: design A, on the right of the main screen.
 
 use anyhow::{Context, Result};
-use notifier_core::model::{Kind, Status};
+use notifier_core::model::{Category, Kind, Status};
 use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
 use notifier_core::config::Config;
@@ -166,6 +166,12 @@ pub fn run(args: &[String]) -> Result<()> {
             Some(tool) => s.store.enable_tool(tool, on, now()),
             None => Ok(()),
         })
+    });
+    let names = Category::ALL.iter().map(|c| c.label()).chain(["Automatic"]).map(Into::into).collect();
+    ui.set_categories(model(names));
+    let r = run.clone();
+    ui.on_categorise(move |id, choice| {
+        r(&|s| s.store.set_category(id.into(), Category::ALL.get(choice as usize).copied()).map(drop))
     });
     ui.set_version(update::VERSION.into());
     ui.set_can_update(update::supported());
@@ -445,12 +451,14 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
             status += &format!(", due {}", when::show(d));
         }
         let (first, rest) = if open { view::rows(&events) } else { (vec![], vec![]) };
+        let category = view::category(&t, &events);
         let links = s.store.links(t.id)?;
         out.push(TaskRow {
             id: t.id as i32,
             title: t.title.as_str().into(),
             line: view::line(&t, &events).unwrap_or_default().into(),
-            status: status.into(),
+            status: format!("{}, {}", category.label(), lower(&status)).into(),
+            category: Category::ALL.iter().position(|c| *c == category).unwrap_or(0) as i32,
             badge,
             tone,
             progress: -1,
@@ -465,6 +473,11 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
     }
     let footer = if s.show_done { "Hide done and snoozed".into() } else { format!("Show done ({done}) and snoozed") };
     Ok((view::headline(needs), footer, out))
+}
+
+fn lower(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
 fn tone_number(t: Tone) -> i32 {

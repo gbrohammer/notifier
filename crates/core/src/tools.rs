@@ -227,7 +227,7 @@ pub fn run_in_terminal(command: &'static str) -> Result<()> {
         c.raw_arg(format!("/c start \"Notifier\" cmd /k {command}"));
         let status = c.status().context("opening a terminal")?;
         anyhow::ensure!(status.success(), "could not open a terminal; copy the command and run it yourself");
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     unix_terminal(command)

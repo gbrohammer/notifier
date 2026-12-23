@@ -76,7 +76,8 @@ pub fn one(store: &Store, id: i64) -> Result<()> {
     let now = now();
     let t = store.task(id)?;
     let events = store.events(id)?;
-    let mut out = format!("{}\n{}", paint(BOLD, &t.title), t.status.label());
+    let kind = view::category(&t, &events).label();
+    let mut out = format!("{}\n{kind}, {}", paint(BOLD, &t.title), t.status.label().to_lowercase());
     if let Some(d) = t.due_at {
         out += &format!(", due {}", when::show(d));
     }

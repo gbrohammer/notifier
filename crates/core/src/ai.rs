@@ -20,7 +20,7 @@ pub struct Advice {
     pub fix: String,
 }
 
-fn ask<T: DeserializeOwned>(config: &Config, system: &str, input: &str, schema: &Value) -> Result<T> {
+pub(crate) fn ask<T: DeserializeOwned>(config: &Config, system: &str, input: &str, schema: &Value) -> Result<T> {
     let mut cmd = crate::tools::command("claude");
     cmd.args(["-p", "--model", &config.ai_model, "--output-format", "json"])
         .args(["--json-schema", &schema.to_string(), "--system-prompt", system])

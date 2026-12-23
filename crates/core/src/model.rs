@@ -118,6 +118,62 @@ impl Status {
     }
 }
 
+/// What kind of work a task is: what to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    Task,
+    Reply,
+    Review,
+    Coding,
+    Fix,
+    Merge,
+    Testing,
+    Ticket,
+}
+
+impl Category {
+    pub const ALL: [Category; 8] = [
+        Category::Task,
+        Category::Reply,
+        Category::Review,
+        Category::Coding,
+        Category::Fix,
+        Category::Merge,
+        Category::Testing,
+        Category::Ticket,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Category::Task => "task",
+            Category::Reply => "reply",
+            Category::Review => "review",
+            Category::Coding => "coding",
+            Category::Fix => "fix",
+            Category::Merge => "merge",
+            Category::Testing => "testing",
+            Category::Ticket => "ticket",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Category> {
+        Category::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Task => "Task",
+            Category::Reply => "Reply",
+            Category::Review => "Review",
+            Category::Coding => "Coding",
+            Category::Fix => "Fix",
+            Category::Merge => "Merge",
+            Category::Testing => "Testing",
+            Category::Ticket => "Ticket",
+        }
+    }
+}
+
 /// An event found on an item. `key` identifies it across syncs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
@@ -137,6 +193,12 @@ pub struct Task {
     pub status: Status,
     pub due_at: Option<i64>,
     pub snoozed_until: Option<i64>,
+    /// Chosen by the user; otherwise see [`crate::view::category`].
+    pub category: Option<Category>,
+    /// The user's own pull request.
+    pub mine: bool,
+    /// GitHub would let it be merged now: approved, checks passed, no conflicts.
+    pub ready: bool,
 }
 
 #[derive(Debug, Clone)]
