@@ -7,6 +7,10 @@ export struct TaskRow {
     badge: int, tone: int, progress: int,
     open: bool, done: bool, started: bool, page: string,
     needs: [EventRow], updates: [EventRow], links: [LinkRow],
+    /// A group of tasks: its id is negative, and its tasks follow it while it is open.
+    group: bool,
+    /// Shown inside an open group.
+    child: bool,
 }
 
 export struct ToolRow {
@@ -102,11 +106,15 @@ component CategoryButton inherits Focusable {
         "M6 8.5 A2.5 2.5 0 1 1 6.01 8.5 M6 20.500 A2.5 2.5 0 1 1 6.01 20.500 M18 14.500 A2.5 2.5 0 1 1 18.01 14.500 M6 8.5 V15.500 M6 8.5 A6 4 0 0 0 12 12 H15.500",
         "M9 3 H15 M10 3 V9 L4.500 18.500 A1.7 1.7 0 0 0 6 21 H18 A1.7 1.7 0 0 0 19.500 18.500 L14 9 V3 M7.500 15 H16.500",
         "M3 7 H21 V10 A2 2 0 0 0 21 14 V17 H3 V14 A2 2 0 0 0 3 10 Z M14.500 7 V9 M14.500 11 V13 M14.500 15 V17",
+        // A group.
+        "M12 3 L21 8 L12 13 L3 8 Z M3 12.300 L12 17.300 L21 12.300 M3 16.500 L12 21.500 L21 16.500",
     ];
-    label: root.choices[root.category] + ", change type";
+    in property <bool> fixed;
+    callback pressed;
+    label: root.fixed ? "Group" : root.choices[root.category] + ", change type";
     width: 32px; height: 32px; border-radius: 6px;
     background: self.hover ? Look.rule : transparent;
-    clicked => { menu.show(); }
+    clicked => { if (root.fixed) { root.pressed(); } else { menu.show(); } }
     Path {
         width: 22px; height: 22px; viewbox-width: 24; viewbox-height: 24;
         stroke: root.category == 4 ? Look.red : root.category == 5 ? Look.green : Look.soft; stroke-width: 1.6px;
@@ -136,19 +144,19 @@ component Task inherits Rectangle {
     callback snooze(int);
     callback categorise(int);
     callback toggle; callback act(string); callback visit(string);
-    background: t.open ? Look.raised : head.hover ? Look.raised : transparent;
+    background: t.open && !t.group ? Look.raised : head.hover ? Look.raised : transparent;
     VerticalLayout {
         Rectangle { height: 1px; background: Look.rule; }
         head := Focusable {
             label: root.t.title + ". " + root.t.line + (root.t.badge > 0 ? ". " + root.t.badge + " new" : "");
             clicked => { root.toggle(); }
             HorizontalLayout {
-                padding: 12px; padding-left: 14px; padding-right: 20px; spacing: 10px;
-                VerticalLayout { alignment: center; CategoryButton { category: root.t.category; choices: root.categories; picked(i) => { root.categorise(i); } } }
+                padding: 12px; padding-left: root.t.child ? 34px : 14px; padding-right: 20px; spacing: 10px;
+                VerticalLayout { alignment: center; CategoryButton { category: root.t.category; fixed: root.t.group; pressed => { root.toggle(); } choices: root.categories; picked(i) => { root.categorise(i); } } }
                 VerticalLayout {
                     horizontal-stretch: 1; spacing: 3px; alignment: center;
                     Text { text: root.t.title; font-size: 15px; font-weight: 600; color: Look.ink; wrap: word-wrap; }
-                    if !root.t.open && root.t.line != "": Text { text: root.t.line; font-size: 13px; color: Look.soft; overflow: elide; }
+                    if (root.t.group || !root.t.open) && root.t.line != "": Text { text: root.t.line; font-size: 13px; color: Look.soft; wrap: root.t.group ? word-wrap : no-wrap; overflow: root.t.group ? clip : elide; }
                 }
                 if root.t.progress >= 0: VerticalLayout {
                     alignment: center;
@@ -167,8 +175,13 @@ component Task inherits Rectangle {
                 }
             }
         }
-        if root.t.open: VerticalLayout {
-            padding-left: 56px; padding-right: 20px; padding-bottom: 18px; spacing: 14px;
+        if root.t.open && root.t.group: HorizontalLayout {
+            padding-left: 56px; padding-bottom: 14px; spacing: 8px; alignment: start;
+            SnoozeButton { choices: root.snooze-choices; picked(i) => { root.snooze(i); } }
+            Btn { label: "Ungroup"; clicked => { root.act("ungroup"); } }
+        }
+        if root.t.open && !root.t.group: VerticalLayout {
+            padding-left: root.t.child ? 76px : 56px; padding-right: 20px; padding-bottom: 18px; spacing: 14px;
             Text { text: root.t.status; font-size: 13px; color: Look.soft; }
             if root.t.needs.length > 0: VerticalLayout {
                 Heading { text: "Needs you"; }
@@ -193,6 +206,7 @@ component Task inherits Rectangle {
                 if !root.t.done && !root.t.started: Btn { label: "Start"; clicked => { root.act("start"); } }
                 if !root.t.done: SnoozeButton { choices: root.snooze-choices; picked(i) => { root.snooze(i); } }
                 if !root.t.done: Btn { label: "Done"; clicked => { root.act("done"); } }
+                if root.t.child: Btn { label: "Take out"; clicked => { root.act("leave"); } }
                 if root.t.done: Btn { label: "Reopen"; clicked => { root.act("todo"); } }
             }
         }
@@ -310,6 +324,8 @@ export component Main inherits Window {
     in-out property <int> section;
     in property <bool> autostart;
     callback set-autostart(bool);
+    in property <bool> ai-groups;
+    callback set-ai-groups(bool);
     in property <string> version;
     in property <bool> can-update;
     in property <bool> auto-update;
@@ -377,6 +393,10 @@ export component Main inherits Window {
                         if root.section == 1: SwitchCard {
                             title: "Start at login"; text: "Keeps watching in the background and shows the bell.";
                             on: root.autostart; changed-to(on) => { root.set-autostart(on); }
+                        }
+                        if root.section == 1: SwitchCard {
+                            title: "Group related tasks"; text: "Claude puts tasks that belong together in one row. Titles of open tasks are sent to it.";
+                            on: root.ai-groups; changed-to(on) => { root.set-ai-groups(on); }
                         }
                         if root.section == 1 && root.can-update: SwitchCard {
                             title: "Update automatically"; text: "Installs new releases from GitHub, checked once a day.";

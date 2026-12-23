@@ -6,6 +6,7 @@ pub mod boards;
 pub mod config;
 pub mod derive;
 pub mod github;
+pub mod groups;
 pub mod model;
 pub mod store;
 pub mod sync;

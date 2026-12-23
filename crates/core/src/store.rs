@@ -1,6 +1,7 @@
 use crate::derive::excerpt;
 use crate::github::Item;
 use crate::model::*;
+use crate::groups::{Group, Proposal};
 use crate::tools::{Access, Tool, ToolState};
 use crate::when::UNTIL_CHANGE;
 use anyhow::{Context, Result, ensure};
@@ -85,6 +86,9 @@ ALTER TABLE tasks ADD COLUMN category TEXT;
 ALTER TABLE tasks ADD COLUMN mine INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN ready INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE items ADD COLUMN open INTEGER;
+CREATE TABLE groups (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, summary TEXT NOT NULL);
+ALTER TABLE tasks ADD COLUMN group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL;
+ALTER TABLE tasks ADD COLUMN group_fixed INTEGER NOT NULL DEFAULT 0;
 ";
 
 pub struct Store {
@@ -101,6 +105,8 @@ fn read_task(r: &Row) -> rusqlite::Result<Task> {
         category: r.get::<_, Option<String>>("category")?.and_then(|c| Category::parse(&c)),
         mine: r.get("mine")?,
         ready: r.get("ready")?,
+        group_id: r.get("group_id")?,
+        group_fixed: r.get("group_fixed")?,
     })
 }
 
@@ -479,6 +485,54 @@ impl Store {
         self.task(id)
     }
 
+    // --- groups
+
+    pub fn groups(&self) -> Result<Vec<Group>> {
+        let mut q = self.db.prepare("SELECT id, name, summary FROM groups ORDER BY id")?;
+        let row = |r: &Row| Ok(Group { id: r.get(0)?, name: r.get(1)?, summary: r.get(2)? });
+        Ok(q.query_map([], row)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Replace the groups. Those that continue keep their number, and tasks that the user
+    /// took out of a group stay out.
+    pub fn set_groups(&mut self, groups: &[Proposal]) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE tasks SET group_id = NULL WHERE status <> 'done'", [])?;
+        let mut kept = vec![];
+        for g in groups {
+            let known = tx.execute("UPDATE groups SET name = ?2, summary = ?3 WHERE id = ?1", params![g.group, g.name, g.summary])?;
+            let id = if known == 1 {
+                g.group
+            } else {
+                tx.execute("INSERT INTO groups (name, summary) VALUES (?1, ?2)", [&g.name, &g.summary])?;
+                tx.last_insert_rowid()
+            };
+            for t in &g.tasks {
+                tx.execute("UPDATE tasks SET group_id = ?2 WHERE id = ?1 AND group_fixed = 0", [*t, id])?;
+            }
+            kept.push(id.to_string());
+        }
+        tx.execute(&format!("DELETE FROM groups WHERE id NOT IN ({})", kept.join(",")), [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn leave_group(&self, id: i64) -> Result<()> {
+        self.db.execute("UPDATE tasks SET group_id = NULL, group_fixed = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn dissolve_group(&self, group: i64) -> Result<()> {
+        self.db.execute("UPDATE tasks SET group_id = NULL, group_fixed = 1 WHERE group_id = ?1", [group])?;
+        self.db.execute("DELETE FROM groups WHERE id = ?1", [group])?;
+        Ok(())
+    }
+
+    pub fn snooze_group(&self, group: i64, until: i64) -> Result<()> {
+        self.db.execute("UPDATE tasks SET snoozed_until = ?2 WHERE group_id = ?1 AND status <> 'done'", [group, until])?;
+        Ok(())
+    }
+
     /// Set the kind of work by hand, or let it follow the task again.
     pub fn set_category(&self, id: i64, category: Option<Category>) -> Result<Task> {
         self.task(id)?;
@@ -762,6 +816,27 @@ mod tests {
         let s = Store::setup(db).unwrap();
         assert_eq!(s.tasks().unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [2]);
         assert_eq!(s.events(2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn groups_continue_and_respect_the_user() {
+        let mut s = Store::in_memory().unwrap();
+        for i in 1..=5 {
+            s.add_task(&format!("T{i}"), None, NOW).unwrap();
+        }
+        let p = |group, name: &str, tasks: &[i64]| Proposal { group, name: name.into(), summary: "s".into(), tasks: tasks.into() };
+        let of = |s: &Store, id| s.task(id).unwrap().group_id;
+        s.set_groups(&[p(0, "A", &[1, 2, 3])]).unwrap();
+        let a = of(&s, 1).unwrap();
+        s.leave_group(3).unwrap();
+        s.set_groups(&[p(a, "A2", &[1, 2, 3]), p(0, "B", &[4, 5])]).unwrap();
+        assert_eq!((of(&s, 1), of(&s, 3)), (Some(a), None));
+        assert_eq!(s.groups().unwrap().iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["A2", "B"]);
+        s.dissolve_group(a).unwrap();
+        s.set_groups(&[p(a, "Again", &[1, 2])]).unwrap();
+        assert_eq!((of(&s, 1), of(&s, 4)), (None, None));
+        s.set_groups(&[]).unwrap();
+        assert!(s.groups().unwrap().is_empty());
     }
 
     #[test]

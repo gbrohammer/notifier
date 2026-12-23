@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use notifier_core::config::Config;
 use notifier_core::model::{Category, Status};
 use notifier_core::store::Store;
-use notifier_core::{autostart, now, open_url, sync, tickets, tools, view, when};
+use notifier_core::{autostart, groups, now, open_url, sync, tickets, tools, view, when};
 use std::process::Command;
 
 /// Your tasks, mentions and reviews in one list.
@@ -62,6 +62,8 @@ enum Cmd {
     Link { id: i64, target: String },
     /// Check whether gh, twg and claude are installed and signed in
     Tools,
+    /// Let Claude group related tasks now
+    Group,
     /// Check GitHub now
     Sync,
     /// Run in the background at login
@@ -187,6 +189,10 @@ fn main() -> Result<()> {
             println!("Linked {target} to task {id}");
         }
         Cmd::Tools => show::tools(&mut store, &Config::load()?)?,
+        Cmd::Group => {
+            groups::update(&mut store, &Config::load()?)?;
+            show::groups(&store)?;
+        }
         Cmd::Sync => {
             let outcome = sync::github(&mut store, &Config::load()?)?;
             println!("{} new", outcome.fresh.len());

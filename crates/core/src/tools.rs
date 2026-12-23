@@ -93,7 +93,7 @@ impl Tool {
         match self {
             Tool::Gh => "Finds mentions, reviews and builds. Required.",
             Tool::Twg => "Will add mentions and tickets from Atlassian. Optional.",
-            Tool::Claude => "Explains errors and, later, sums up tasks. Optional.",
+            Tool::Claude => "Groups related tasks and explains errors. Task titles and error texts are sent to it. Optional.",
         }
     }
 

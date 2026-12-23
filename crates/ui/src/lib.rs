@@ -6,10 +6,11 @@ use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
 use notifier_core::config::Config;
 use notifier_core::tools::{Access, Tool};
-use notifier_core::{config, autostart, now, open_url, tools, update, when};
+use notifier_core::{autostart, config, groups, now, open_url, tools, update, when};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,7 @@ const PANEL: f64 = 56.0;
 struct State {
     store: Store,
     open: Option<i64>,
+    open_groups: HashSet<i64>,
     show_done: bool,
     /// What is on screen, to redraw only after a change.
     shown: String,
@@ -53,7 +55,7 @@ pub fn run(args: &[String]) -> Result<()> {
         ["--task", id] => id.parse().ok(),
         _ => None,
     };
-    let state = Rc::new(RefCell::new(State { store, open, show_done: false, shown: String::new() }));
+    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), show_done: false, shown: String::new() }));
     ui.set_setup(setup);
     ui.set_first_run(first_run && !general);
     ui.set_section(i32::from(general));
@@ -79,6 +81,12 @@ pub fn run(args: &[String]) -> Result<()> {
     ui.on_toggle(move |id| {
         r(&|s| {
             let id = i64::from(id);
+            if id < 0 {
+                if !s.open_groups.remove(&-id) {
+                    s.open_groups.insert(-id);
+                }
+                return Ok(());
+            }
             // Events count as seen once the task is closed again, so that "new" stays visible
             // while reading.
             if let Some(old) = s.open.take() {
@@ -95,6 +103,12 @@ pub fn run(args: &[String]) -> Result<()> {
     ui.on_act(move |id, what| {
         r(&|s| {
             let id = i64::from(id);
+            if what == "ungroup" {
+                return s.store.dissolve_group(-id);
+            }
+            if what == "leave" {
+                return s.store.leave_group(id);
+            }
             match what.as_str() {
                 "start" => s.store.set_status(id, Status::InProgress, now())?,
                 "todo" => s.store.set_status(id, Status::Todo, now())?,
@@ -110,7 +124,11 @@ pub fn run(args: &[String]) -> Result<()> {
     ui.on_snooze(move |id, choice| {
         r(&|s| {
             if let Some((_, until)) = when::snooze_choices_now().get(choice as usize) {
-                s.store.snooze(id.into(), *until)?;
+                if id < 0 {
+                    s.store.snooze_group(i64::from(-id), *until)?;
+                } else {
+                    s.store.snooze(id.into(), *until)?;
+                }
                 s.open = None;
             }
             Ok(())
@@ -175,6 +193,8 @@ pub fn run(args: &[String]) -> Result<()> {
     });
     ui.set_version(update::VERSION.into());
     ui.set_can_update(update::supported());
+    let r = run.clone();
+    ui.on_set_ai_groups(move |on| r(&|s| s.store.set_state("ai_groups", if on { "on" } else { "off" })));
     let r = run.clone();
     ui.on_set_auto_update(move |on| r(&|s| s.store.set_state("auto_update", if on { "on" } else { "off" })));
     let r = run.clone();
@@ -385,6 +405,7 @@ fn place(ui: &Main, window: &winit::window::Window) {
 
 fn refresh(ui: &Main, state: &RefCell<State>) {
     let mut s = state.borrow_mut();
+    ui.set_ai_groups(groups::enabled(&s.store).unwrap_or(false));
     ui.set_auto_update(s.store.state("auto_update").ok().flatten().is_none_or(|v| v != "off"));
     ui.set_update_status(s.store.state("update_status").ok().flatten().unwrap_or_default().into());
     match (tool_rows(&s.store), s.store.tools()) {
@@ -432,6 +453,7 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
     let now = now();
     let (mut needs, mut done) = (0, 0);
     let mut out = vec![];
+    let mut group_of = vec![];
     for t in s.store.tasks()? {
         let is_done = t.status == Status::Done;
         done += usize::from(is_done);
@@ -452,6 +474,7 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
         }
         let (first, rest) = if open { view::rows(&events) } else { (vec![], vec![]) };
         let category = view::category(&t, &events);
+        group_of.push(t.group_id);
         let links = s.store.links(t.id)?;
         out.push(TaskRow {
             id: t.id as i32,
@@ -468,11 +491,55 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
             page: links.iter().map(|l| l.url.as_str()).find(|u| !u.is_empty()).unwrap_or_default().into(),
             needs: model(first.iter().map(|r| event_row(r, now)).collect()),
             updates: model(rest.iter().map(|r| event_row(r, now)).collect()),
+            group: false,
+            child: false,
             links: model(links.iter().map(|l| LinkRow { name: l.reference.as_str().into(), url: l.url.as_str().into() }).collect()),
         });
     }
     let footer = if s.show_done { "Hide done and snoozed".into() } else { format!("Show done ({done}) and snoozed") };
+    let out = if groups::enabled(&s.store)? { grouped(s, out, &group_of)? } else { out };
     Ok((view::headline(needs), footer, out))
+}
+
+/// Put the tasks of a group behind one row, at the place of the first and so most urgent one.
+fn grouped(s: &State, rows: Vec<TaskRow>, group_of: &[Option<i64>]) -> Result<Vec<TaskRow>> {
+    let groups = s.store.groups()?;
+    let mut members: HashMap<i64, Vec<TaskRow>> = HashMap::new();
+    for (row, group) in rows.iter().zip(group_of) {
+        if let Some(g) = group {
+            members.entry(*g).or_default().push(row.clone());
+        }
+    }
+    let mut out = vec![];
+    for (row, group) in rows.into_iter().zip(group_of) {
+        let known = group.and_then(|g| groups.iter().find(|x| x.id == g));
+        // One task alone is not a group.
+        let Some(g) = known.filter(|g| members.get(&g.id).is_none_or(|m| m.len() > 1)) else {
+            out.push(row);
+            continue;
+        };
+        // Placed with the first member already.
+        let Some(tasks) = members.remove(&g.id) else { continue };
+        let open = s.open_groups.contains(&g.id) || tasks.iter().any(|t| t.open);
+        let urgent = tasks.iter().find(|t| t.tone == 1 || t.tone == 2);
+        let line = urgent.map_or(g.summary.as_str(), |t| t.line.as_str());
+        out.push(TaskRow {
+            id: -(g.id as i32),
+            title: g.name.as_str().into(),
+            line: format!("{} tasks. {line}", tasks.len()).into(),
+            category: Category::ALL.len() as i32,
+            badge: tasks.iter().map(|t| t.badge).sum(),
+            tone: tasks.iter().map(|t| t.tone).filter(|t| *t > 0).min().unwrap_or(0),
+            progress: -1,
+            open,
+            group: true,
+            ..Default::default()
+        });
+        if open {
+            out.extend(tasks.into_iter().map(|t| TaskRow { child: true, ..t }));
+        }
+    }
+    Ok(out)
 }
 
 fn lower(s: &str) -> String {

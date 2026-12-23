@@ -199,6 +199,9 @@ pub struct Task {
     pub mine: bool,
     /// GitHub would let it be merged now: approved, checks passed, no conflicts.
     pub ready: bool,
+    pub group_id: Option<i64>,
+    /// The user took it out of a group, so it stays out.
+    pub group_fixed: bool,
 }
 
 #[derive(Debug, Clone)]

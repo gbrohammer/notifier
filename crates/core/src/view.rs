@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn category_follows_a_pull_request() {
         let e = |kind, resolved| StoredEvent { kind, text: String::new(), url: String::new(), at: 0, read: true, resolved };
-        let mut t = Task { id: 1, title: String::new(), status: Status::InProgress, due_at: None, snoozed_until: None, category: None, mine: true, ready: false };
+        let mut t = Task { id: 1, title: String::new(), status: Status::InProgress, due_at: None, snoozed_until: None, category: None, mine: true, ready: false, group_id: None, group_fixed: false };
         assert_eq!(category(&t, &[]), Category::Coding);
         assert_eq!(category(&t, &[e(Kind::BuildFailed, false)]), Category::Fix);
         assert_eq!(category(&t, &[e(Kind::BuildFailed, true)]), Category::Coding);

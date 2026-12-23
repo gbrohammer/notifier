@@ -66,7 +66,7 @@ pub fn explain_error(config: &Config, tool: &str, error: &str) -> Result<Advice>
 }
 
 /// One line without control characters, cut to `max` characters.
-fn clean(s: &str, max: usize) -> String {
+pub(crate) fn clean(s: &str, max: usize) -> String {
     let words = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let line: String = words.chars().filter(|c| !c.is_control()).collect();
     if line.chars().count() <= max {

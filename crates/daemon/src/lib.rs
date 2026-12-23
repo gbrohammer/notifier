@@ -8,7 +8,7 @@ mod tray_native;
 mod window;
 
 use anyhow::{Context, Result};
-use notifier_core::{ai, autostart, update};
+use notifier_core::{ai, autostart, groups, update};
 use notifier_core::config::{self, Config};
 use notifier_core::model::{Fresh, Kind};
 use notifier_core::store::Store;
@@ -21,6 +21,8 @@ const TICK: Duration = Duration::from_secs(15);
 /// Set for the program that takes over after an update.
 const RESTARTED: &str = "NOTIFIER_RESTARTED";
 const UPDATE_EVERY: i64 = 86400;
+/// At most this often, so that a busy hour does not cost a question per task.
+const GROUPS_EVERY: i64 = 600;
 const MAX_WAIT: i64 = 15 * 60;
 /// How often to ask the other tools whether they are signed in, and how often while one is not.
 const ACCESS_EVERY: i64 = 3600;
@@ -89,6 +91,7 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) 
     let mut failures = 0;
     let mut next_sync = 0;
     let mut next_clean = 0;
+    let mut next_groups = 0;
     let mut next_access = 0;
     // Not at once: at login the network may not be up yet.
     let mut next_update = notifier_core::now() + 120;
@@ -142,6 +145,14 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) 
         }
         if let Err(e) = timers(&store, &config, now) {
             eprintln!("timers: {e:#}");
+        }
+        let claude = store.tools()?.iter().any(|t| t.tool == Tool::Claude && t.access == Access::Ok && t.enabled != Some(false));
+        if now >= next_groups && claude && groups::enabled(&store)? && groups::wanted(&store)? {
+            next_groups = now + GROUPS_EVERY;
+            if let Err(e) = groups::update(&mut store, &config) {
+                eprintln!("grouping: {e:#}");
+                next_groups = now + 3600;
+            }
         }
         let asked = store.state("update_now")?.is_some_and(|s| s == "1");
         let auto = store.state("auto_update")?.is_none_or(|s| s != "off") && update::supported();

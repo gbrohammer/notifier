@@ -125,3 +125,16 @@ pub fn tools(store: &mut Store, config: &Config) -> Result<()> {
     }
     print(&out)
 }
+
+pub fn groups(store: &Store) -> Result<()> {
+    let tasks = store.tasks()?;
+    let mut out = String::new();
+    for g in store.groups()? {
+        out += &format!("{}\n{}\n", paint(BOLD, &g.name), g.summary);
+        for t in tasks.iter().filter(|t| t.group_id == Some(g.id)) {
+            out += &format!("{:>4}  {}\n", t.id, t.title);
+        }
+        out += "\n";
+    }
+    print(if out.is_empty() { "No tasks belong together.\n" } else { &out })
+}
