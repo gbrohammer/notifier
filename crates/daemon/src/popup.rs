@@ -1,4 +1,4 @@
-use notifier_core::{model::Status, store::Store};
+use notifier_core::{config::Config, done, model::Status, store::Store};
 use notify_rust::{Notification, Timeout};
 
 #[cfg(windows)]
@@ -169,7 +169,14 @@ fn act(action: &str, id: i64, url: &str) -> anyhow::Result<()> {
             ask_how_long(id)?;
         }
         "done" => {
-            Store::open_default()?.set_status(id, Status::Done, now)?;
+            let mut store = Store::open_default()?;
+            if done::form(done::PROVIDERS, &store, &Config::load()?, id)?.is_none() {
+                store.set_status(id, Status::Done, now)?;
+                return Ok(());
+            }
+            // An open window sees this too.
+            store.set_state("ask_done", &id.to_string())?;
+            crate::window::start(&[])?.wait()?;
         }
         _ => {}
     }

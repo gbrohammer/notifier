@@ -150,7 +150,7 @@ pub fn tools(store: &mut Store, config: &Config) -> Result<()> {
     for tool in Tool::ALL {
         let (access, _) = tool.check(config.program(tool));
         store.set_tool(tool, access, tool.problem(access), now())?;
-        out += &format!("{:<20} {:<14} {}\n", tool.service(), if store.tool_is_off(tool)? { "Off" } else { access.label() }, paint(GREY, tool.purpose()));
+        out += &format!("{:<20} {:<14} {}\n", tool.service(), if store.tool_is_off(tool)? { "Off" } else if tool == Tool::PagerDuty && access == notifier_core::tools::Access::Missing { "Not set up" } else { access.label() }, paint(GREY, tool.purpose()));
         if let Some(command) = tool.command(access).filter(|_| !store.tool_is_off(tool).unwrap_or(false)) {
             out += &format!("{:<20} Run: {command}\n", "");
         }

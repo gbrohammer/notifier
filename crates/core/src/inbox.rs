@@ -1,8 +1,11 @@
 //! What happens to GitHub's own notifications when the user marks a task as done.
 
 use crate::config::Config;
+use crate::done::Provider;
 use crate::github::GitHub;
+use crate::model::Link;
 use crate::store::Store;
+use crate::tools::Tool;
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,22 +26,20 @@ impl Inbox {
     }
 }
 
-/// Handle the tasks that were marked as done since the last time.
-pub fn tidy(store: &Store, config: &Config) -> Result<()> {
-    let wanted = Inbox::wanted(store)?;
-    for task in store.ticked_off()? {
-        let pages: Vec<(String, String)> = store
-            .links(task)?
-            .into_iter()
-            .filter(|l| l.kind == "pr" || l.kind == "issue")
-            .filter_map(|l| Some((l.reference.split_once('#')?.0.to_string(), l.url)))
-            .collect();
-        if wanted != Inbox::Leave {
-            for (repo, url) in pages {
-                GitHub { config }.settle(&repo, &url, wanted == Inbox::Remove)?;
-            }
-        }
-        store.tidied(task)?;
+pub struct GitHubInbox;
+
+impl Provider for GitHubInbox {
+    fn owns(&self, link: &Link) -> bool {
+        link.kind == "pr" || link.kind == "issue"
     }
-    Ok(())
+
+    fn after(&self, store: &Store, config: &Config, link: &Link) -> Result<()> {
+        let wanted = Inbox::wanted(store)?;
+        match link.reference.split_once('#') {
+            Some((repo, _)) if wanted != Inbox::Leave && !store.tool_is_off(Tool::Gh)? => {
+                GitHub { config }.settle(repo, &link.url, wanted == Inbox::Remove)
+            }
+            _ => Ok(()),
+        }
+    }
 }

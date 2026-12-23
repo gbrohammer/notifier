@@ -1,4 +1,4 @@
-import { LineEdit, ScrollView, Switch, Palette, AboutSlint } from "std-widgets.slint";
+import { LineEdit, TextEdit, ComboBox, ScrollView, Switch, Palette, AboutSlint } from "std-widgets.slint";
 
 export struct EventRow { kind: string, text: string, when: string, url: string, tone: int, new: bool }
 export struct LinkRow { name: string, url: string }
@@ -27,7 +27,12 @@ export struct TaskRow {
 export struct ToolRow {
     name: string, service: string, purpose: string, status: string, problem: string,
     command: string, fix: string, tone: int, found: bool, enabled: bool,
+    /// For a service to connect to: how it is set up. Empty for a program.
+    steps: string, values: [string], connected: bool, waiting: bool,
 }
+
+/// One way to finish a task, see done.rs.
+export struct DoneChoice { label: string, needs-comment: bool, takes-comment: bool, pick: string, options: [string] }
 
 global Look {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
@@ -305,6 +310,10 @@ component Task inherits Rectangle {
 component ToolCard inherits Rectangle {
     in property <ToolRow> t;
     callback fix; callback enable(bool);
+    in-out property <string> client;
+    in-out property <bool> unfolded;
+    in property <[string]> regions; in property <int> region;
+    callback connect(string); callback disconnect; callback pick-region(int);
     border-width: 1px; border-color: Look.track; border-radius: 6px; background: Look.raised;
     VerticalLayout {
         padding: 16px; spacing: 6px;
@@ -316,7 +325,39 @@ component ToolCard inherits Rectangle {
         }
         Text { text: root.t.purpose; font-size: 13px; color: Look.soft; wrap: word-wrap; }
         if root.t.problem != "": Text { text: root.t.problem; font-size: 13px; color: Look.ink; wrap: word-wrap; }
-        if root.t.fix != "": VerticalLayout {
+        if root.t.steps != "" && !root.t.connected && !root.unfolded: HorizontalLayout { padding-top: 6px; alignment: start; Btn { label: "Set up"; clicked => { root.unfolded = true; } } }
+        if root.t.steps != "" && !root.t.connected && root.unfolded: VerticalLayout {
+            padding-top: 6px; spacing: 10px;
+            Text { text: root.t.steps; font-size: 13px; color: Look.ink; wrap: word-wrap; }
+            for v in root.t.values: Rectangle {
+                background: Look.ground; border-radius: 4px;
+                HorizontalLayout {
+                    padding: 8px; padding-left: 10px; spacing: 8px;
+                    value := TextInput { horizontal-stretch: 1; text: v; read-only: true; font-family: "monospace"; font-size: 12px; color: Look.ink; wrap: word-wrap; single-line: false; vertical-alignment: center; }
+                    VerticalLayout {
+                        alignment: center;
+                        Btn {
+                            property <bool> done;
+                            height: 32px; label: self.done ? "Copied" : "Copy";
+                            clicked => { value.select-all(); value.copy(); self.done = true; }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px; alignment: start;
+                Text { text: "Region"; font-size: 13px; color: Look.ink; vertical-alignment: center; }
+                for r[i] in root.regions: Btn { height: 32px; label: r; primary: i == root.region; clicked => { root.pick-region(i); } }
+            }
+            LineEdit { height: 40px; font-size: 13px; placeholder-text: "Client ID"; text <=> root.client; accepted => { root.connect(root.client); } }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                Btn { label: root.t.waiting ? "Waiting for the browser…" : "Connect"; primary: true; opacity: root.client != "" && !root.t.waiting ? 1 : 0.5; clicked => { if (root.client != "" && !root.t.waiting) { root.connect(root.client); } } }
+                Btn { label: "PagerDuty's instructions"; clicked => { root.fix(); } }
+            }
+        }
+        if root.t.connected: HorizontalLayout { padding-top: 6px; alignment: start; Btn { label: "Disconnect"; clicked => { root.disconnect(); } } }
+        if root.t.fix != "" && root.t.steps == "": VerticalLayout {
             padding-top: 6px; spacing: 10px;
             Rectangle {
                 visible: root.t.command != ""; height: self.visible ? self.preferred-height : 0px;
@@ -344,6 +385,59 @@ component IconButton inherits Focusable {
     width: 32px; height: 32px; border-radius: 5px;
     background: self.hover ? Look.rule : transparent;
     Path { width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16; stroke: Look.soft; stroke-width: 1.6px; commands: root.icon; }
+}
+
+/// Asks how to finish a task, for services that want to know.
+component DoneDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> task;
+    in property <[DoneChoice]> choices;
+    in property <bool> busy;
+    in property <string> problem;
+    callback answer(int, string, int);
+    callback cancel;
+    property <int> chosen: 0;
+    property <int> picked: -1;
+    property <DoneChoice> now: root.choices[root.chosen];
+    property <bool> complete: (!root.now.needs-comment || comment.text != "") && (root.now.pick == "" || root.picked >= 0);
+    background: Look.dark ? #000000a0 : #00000060;
+    // Nothing behind it can be clicked.
+    TouchArea { }
+    Rectangle {
+        width: min(parent.width - 32px, 440px); height: box.preferred-height;
+        background: Look.ground; border-width: 1px; border-color: Look.track; border-radius: 8px;
+        box := VerticalLayout {
+            padding: 20px; spacing: 12px;
+            Text { text: root.title; font-size: 18px; font-weight: 700; color: Look.ink; wrap: word-wrap; }
+            Text { text: root.task; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+            if root.choices.length > 1: HorizontalLayout {
+                spacing: 6px; alignment: start;
+                for c[i] in root.choices: Btn { label: c.label; primary: i == root.chosen; clicked => { root.chosen = i; root.picked = -1; } }
+            }
+            if root.now.pick != "": VerticalLayout {
+                spacing: 6px;
+                Text { text: root.now.pick; font-size: 13px; font-weight: 600; color: Look.ink; }
+                ComboBox {
+                    height: 40px; model: root.now.options; current-index: root.picked;
+                    selected => { root.picked = self.current-index; }
+                }
+            }
+            VerticalLayout {
+                visible: root.now.takes-comment; spacing: 6px;
+                Text { text: root.now.needs-comment ? "Comment" : "Comment (optional)"; font-size: 13px; font-weight: 600; color: Look.ink; }
+                comment := TextEdit { height: 96px; font-size: 13px; wrap: word-wrap; enabled: !root.busy; }
+            }
+            if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px; alignment: end;
+                Btn { label: "Cancel"; clicked => { root.cancel(); } }
+                Btn {
+                    label: root.busy ? "One moment…" : root.now.label; primary: true; opacity: root.complete && !root.busy ? 1 : 0.5;
+                    clicked => { if (root.complete && !root.busy) { root.answer(root.chosen, comment.text, root.picked); } }
+                }
+            }
+        }
+    }
 }
 
 component GearButton inherits IconButton {
@@ -454,8 +548,23 @@ export component Main inherits Window {
     callback show-setup(bool);
     callback fix-tool(string);
     callback enable-tool(string, bool);
+    in-out property <string> pd-client;
+    in-out property <bool> pd-unfolded;
+    in property <[string]> pd-regions;
+    in property <int> pd-region;
+    callback pd-connect(string);
+    callback pd-disconnect;
+    callback pd-pick-region(int);
     callback refresh;
     callback dismiss;
+    /// The question about finishing a task is on screen.
+    in-out property <bool> asking;
+    in property <string> ask-title;
+    in property <string> ask-task;
+    in property <[DoneChoice]> ask-choices;
+    in property <bool> ask-busy;
+    in property <string> ask-problem;
+    callback answer-done(int, string, int);
 
     title: "Notifier";
     icon: @image-url("icon.svg");
@@ -469,7 +578,7 @@ export component Main inherits Window {
 
     keys := FocusScope {
         key-pressed(e) => {
-            if (e.text == Key.Escape) { root.dismiss(); return accept; }
+            if (e.text == Key.Escape) { if (root.asking) { root.asking = false; } else { root.dismiss(); } return accept; }
             return reject;
         }
         if root.setup: HorizontalLayout {
@@ -496,8 +605,8 @@ export component Main inherits Window {
                         CloseButton { clicked => { root.dismiss(); } }
                     }
                     if root.section == 0: Text {
-                        text: root.first-run ? "Set up the command-line tools that Notifier reads from. Those already on this computer are switched on. No passwords are stored, and this page updates by itself."
-                            : "Notifier uses the command-line tools you are signed in to. A tool that is switched off is not checked and never asks for anything.";
+                        text: root.first-run ? "Set up what Notifier reads from. Tools already on this computer are switched on. This page updates by itself."
+                            : "Notifier uses the tools you are signed in to. One that is switched off is not checked and never asks for anything.";
                         font-size: 13px; color: Look.soft; wrap: word-wrap;
                     }
                 }
@@ -563,7 +672,7 @@ export component Main inherits Window {
                             font-size: 13px; color: Look.soft; wrap: word-wrap;
                         }
                         for b in root.section == 2 ? root.boards : []: BoardCard { b: b; stages: root.stages; pick(status, i) => { root.set-stage(b.project, status, i); } }
-                        for t in root.section == 0 ? root.tools : []: ToolCard { t: t; fix => { root.fix-tool(t.name); } enable(on) => { root.enable-tool(t.name, on); } }
+                        for t in root.section == 0 ? root.tools : []: ToolCard { t: t; fix => { root.fix-tool(t.name); } enable(on) => { root.enable-tool(t.name, on); } client <=> root.pd-client; unfolded <=> root.pd-unfolded; regions: root.pd-regions; region: root.pd-region; connect(id) => { root.pd-connect(id); } disconnect => { root.pd-disconnect(); } pick-region(i) => { root.pd-pick-region(i); } }
                         if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
                         if root.first-run: HorizontalLayout { alignment: start; Btn { label: root.ready ? "Go to my tasks" : "Skip for now"; primary: root.ready; clicked => { root.show-setup(false); } } }
                     }
@@ -614,6 +723,11 @@ export component Main inherits Window {
                 if root.activity != "": Text { x: parent.width - self.width - 20px; text: root.activity + "…"; font-size: 13px; color: Look.blue; }
             }
         }
+    }
+    if root.asking: DoneDialog {
+        title: root.ask-title; task: root.ask-task; choices: root.ask-choices; busy: root.ask-busy; problem: root.ask-problem;
+        answer(choice, comment, pick) => { root.answer-done(choice, comment, pick); }
+        cancel => { root.asking = false; }
     }
     Rectangle { border-width: 1px; border-color: Look.track; }
 }

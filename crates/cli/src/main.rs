@@ -9,7 +9,7 @@ use notifier_core::config::Config;
 use notifier_core::model::{Category, Status};
 use notifier_core::tools::{Access, Tool};
 use notifier_core::store::Store;
-use notifier_core::{autostart, groups, intake, notes, now, open_url, sync, tickets, tools, view, when};
+use notifier_core::{done, autostart, groups, intake, notes, now, open_url, sync, tickets, tools, view, when};
 use std::process::Command;
 
 /// Your tasks, mentions and reviews in one list.
@@ -170,6 +170,12 @@ fn main() -> Result<()> {
         Cmd::Todo { id } => status(&mut store, id, Status::Todo)?,
         Cmd::Done { ids } => {
             for id in ids {
+                if done::form(done::PROVIDERS, &store, &Config::load()?, id)?.is_some() {
+                    store.set_state("ask_done", &id.to_string())?;
+                    println!("Task {id} has a question first; see the window.");
+                    drop(store);
+                    return notifier_ui::run(&[]);
+                }
                 status(&mut store, id, Status::Done)?;
             }
         }

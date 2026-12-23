@@ -10,6 +10,8 @@ pub enum Tool {
     Gh,
     Twg,
     Claude,
+    /// Not a program: a service on the web.
+    PagerDuty,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,13 +69,14 @@ pub struct ToolState {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::Gh, Tool::Twg, Tool::Claude];
+    pub const ALL: [Tool; 4] = [Tool::Gh, Tool::Twg, Tool::PagerDuty, Tool::Claude];
 
     pub fn name(self) -> &'static str {
         match self {
             Tool::Gh => "gh",
             Tool::Twg => "twg",
             Tool::Claude => "claude",
+            Tool::PagerDuty => "pagerduty",
         }
     }
 
@@ -86,6 +89,7 @@ impl Tool {
             Tool::Gh => "GitHub",
             Tool::Twg => "Jira and Confluence",
             Tool::Claude => "Claude",
+            Tool::PagerDuty => "PagerDuty",
         }
     }
 
@@ -93,6 +97,7 @@ impl Tool {
         match self {
             Tool::Gh => "Finds mentions, reviews and builds. Required.",
             Tool::Twg => "Finds your tickets and mentions in comments and pages. Optional.",
+            Tool::PagerDuty => "Finds the incidents assigned to you. Done can resolve or reassign them. Optional.",
             Tool::Claude => "Groups and words your tasks, and reads how your Jira boards work. Optional.",
         }
     }
@@ -126,6 +131,7 @@ impl Tool {
         match self {
             Tool::Gh => "https://cli.github.com",
             Tool::Twg => "https://developer.atlassian.com/cloud/twg-cli/getting-started/installation/",
+            Tool::PagerDuty => "https://docs.pagerduty.com/developer/register-an-app",
             Tool::Claude => "https://code.claude.com/docs/en/setup",
         }
     }
@@ -145,6 +151,7 @@ impl Tool {
             Tool::Gh => &["api", "user", "--silent"],
             Tool::Twg => &["whoami", "--output", "json"],
             Tool::Claude => &["auth", "status"],
+            Tool::PagerDuty => return crate::pagerduty::check(),
         };
         let mut cmd = command(program);
         cmd.args(args).env("GH_PROMPT_DISABLED", "1");
@@ -163,6 +170,7 @@ impl Tool {
             Tool::Twg => stdout.contains("\"AUTH_REQUIRED\""),
             Tool::Claude => serde_json::from_str::<serde_json::Value>(&stdout)
                 .is_ok_and(|v| v["loggedIn"] == false),
+            Tool::PagerDuty => false,
         };
         match (signed_out, out.status.success()) {
             (true, _) => Access::SignedOut,

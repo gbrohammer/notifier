@@ -8,7 +8,7 @@ use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
 use notifier_core::config::Config;
 use notifier_core::tools::{Access, Tool};
-use notifier_core::{autostart, config, groups, intake, notes, now, open_url, tools, update, when};
+use notifier_core::{autostart, config, done, groups, intake, notes, now, open_url, pagerduty, tools, update, when};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Model as _, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
@@ -39,6 +39,46 @@ struct State {
     /// The rows on screen, and what they print, to change only what is different.
     rows: Rc<VecModel<TaskRow>>,
     prints: Vec<(i32, String)>,
+    /// To copy while setting up PagerDuty. One list, so that rows can be compared.
+    values: ModelRc<slint::SharedString>,
+    /// A question about finishing a task that is not on screen yet, and the one that is.
+    ask: Option<(i64, done::Form)>,
+    asked: Option<(i64, done::Form)>,
+}
+
+/// Mark a task as done, or put the question of its service on screen first.
+fn finish(s: &mut State, id: i64) -> Result<()> {
+    match done::form(done::PROVIDERS, &s.store, &Config::load()?, id)? {
+        Some(form) => s.ask = Some((id, form)),
+        None => {
+            s.store.set_status(id, Status::Done, now())?;
+            s.open = None;
+        }
+    }
+    Ok(())
+}
+
+fn show_question(ui: &Main, state: &RefCell<State>) {
+    let mut s = state.borrow_mut();
+    let Some((id, form)) = s.ask.take() else { return };
+    ui.set_ask_title(form.title.as_str().into());
+    ui.set_ask_task(s.store.task(id).map(|t| t.title).unwrap_or_default().into());
+    ui.set_ask_choices(model(
+        form.choices
+            .iter()
+            .map(|c| DoneChoice {
+                label: c.label.into(),
+                needs_comment: c.comment == done::Comment::Required,
+                takes_comment: c.comment != done::Comment::None,
+                pick: c.pick.as_ref().map(|p| p.0).unwrap_or_default().into(),
+                options: model(c.pick.iter().flat_map(|p| &p.1).map(|o| o.1.as_str().into()).collect()),
+            })
+            .collect(),
+    ));
+    ui.set_ask_problem("".into());
+    ui.set_ask_busy(false);
+    ui.set_asking(true);
+    s.asked = Some((id, form));
 }
 
 /// The settings page that was asked for, other than the tools.
@@ -69,7 +109,9 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     // A popup can be about a task that just ended.
     let away = open.and_then(|id| store.task(id).ok()).is_some_and(|t| view::section(&t, now()).is_some());
-    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, rows: Rc::default(), prints: vec![] }));
+    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, rows: Rc::default(), prints: vec![], values: model(vec![pagerduty::REDIRECT.into(), pagerduty::SCOPES.into()]), ask: None, asked: None }));
+    ui.set_pd_regions(model(pagerduty::REGIONS.iter().map(|r| r.1.into()).collect()));
+    ui.set_pd_client(state.borrow().store.state("pagerduty_client")?.unwrap_or_default().into());
     ui.set_tasks(ModelRc::from(state.borrow().rows.clone()));
     ui.set_setup(setup);
     ui.set_first_run(first_run && page.is_none());
@@ -88,6 +130,7 @@ pub fn run(args: &[String]) -> Result<()> {
             let result = f(&mut state.borrow_mut());
             ui.set_problem(result.err().map(|e| format!("{e:#}")).unwrap_or_default().into());
             refresh(&ui, &state);
+            show_question(&ui, &state);
         }
     };
     let r = run.clone();
@@ -137,16 +180,42 @@ pub fn run(args: &[String]) -> Result<()> {
             if what == "leave" {
                 return s.store.leave_group(id);
             }
+            if what == "done" {
+                return finish(s, id);
+            }
             match what.as_str() {
                 "start" => s.store.set_status(id, Status::InProgress, now())?,
-                "todo" => s.store.set_status(id, Status::Todo, now())?,
-                _ => s.store.set_status(id, Status::Done, now())?,
+                _ => s.store.set_status(id, Status::Todo, now())?,
             };
             if what != "start" {
                 s.open = None;
             }
             Ok(())
         })
+    });
+    let (weak, asked) = (ui.as_weak(), state.clone());
+    ui.on_answer_done(move |choice, comment, pick| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some((id, form)) = asked.borrow().asked.clone() else { return };
+        let Some(choice) = form.choices.get(choice as usize) else { return };
+        let pick = choice.pick.as_ref().and_then(|p| p.1.get(pick as usize)).map(|o| o.0.clone()).unwrap_or_default();
+        let answer = done::Answer { choice: choice.id.into(), comment: comment.trim().into(), pick };
+        ui.set_ask_busy(true);
+        ui.set_ask_problem("".into());
+        // The service can take a while to answer.
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            let result = Store::open_default()
+                .and_then(|mut s| done::finish(done::PROVIDERS, &mut s, &Config::load()?, id, &answer, now()));
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_ask_busy(false);
+                match result {
+                    Ok(_) => ui.set_asking(false),
+                    Err(e) => ui.set_ask_problem(format!("{e:#}").into()),
+                }
+                ui.invoke_refresh();
+            });
+        });
     });
     let r = run.clone();
     ui.on_snooze(move |id, choice| {
@@ -211,6 +280,41 @@ pub fn run(args: &[String]) -> Result<()> {
                 None => open_url(t.tool.page()),
             }
         })
+    });
+    let r = run.clone();
+    ui.on_pd_pick_region(move |i| {
+        r(&|s| match pagerduty::REGIONS.get(i as usize) {
+            Some(region) => s.store.set_state("pagerduty_region", region.0),
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
+    ui.on_pd_disconnect(move || {
+        r(&|s| {
+            pagerduty::disconnect(&s.store)?;
+            s.store.set_tool(Tool::PagerDuty, Access::Missing, None, now()).map(drop)
+        })
+    });
+    let weak = ui.as_weak();
+    ui.on_pd_connect(move |client| {
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            let work = || -> Result<()> {
+                let mut store = Store::open_default()?;
+                store.set_state("pagerduty_waiting", &(now() + 300).to_string())?;
+                let result = pagerduty::connect(&store, &client);
+                store.set_state("pagerduty_waiting", "")?;
+                result?;
+                store.set_tool(Tool::PagerDuty, Access::Ok, None, now())?;
+                store.enable_tool(Tool::PagerDuty, true, now())?;
+                store.set_state("sync_now", "1")
+            };
+            let problem = work().err().map(|e| format!("{e:#}")).unwrap_or_default();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.invoke_refresh();
+                ui.set_problem(problem.into());
+            });
+        });
     });
     let r = run.clone();
     ui.on_enable_tool(move |name, on| {
@@ -333,6 +437,15 @@ pub fn run(args: &[String]) -> Result<()> {
                 }
                 return;
             }
+            // Done was clicked in a popup, and the service has a question.
+            let wanted = timed.borrow().store.state("ask_done").ok().flatten().and_then(|id| id.parse().ok());
+            if let Some(id) = wanted {
+                let mut s = timed.borrow_mut();
+                if let Err(e) = s.store.set_state("ask_done", "").and_then(|_| finish(&mut s, id)) {
+                    ui.set_problem(format!("{e:#}").into());
+                }
+            }
+            show_question(&ui, &timed);
             refresh(&ui, &timed);
         }
     });
@@ -401,6 +514,9 @@ fn check(tool: Tool, all: bool) -> Result<()> {
     if store.tool_is_off(tool)? || (!all && old == Some(Access::Ok)) {
         return Ok(());
     }
+    if tool == Tool::PagerDuty {
+        store.set_state("pagerduty_lacks", &pagerduty::missing().unwrap_or_default())?;
+    }
     let (access, _) = tool.check(Config::load()?.program(tool));
     // The daemon knows more about a tool that is signed in but keeps failing.
     if access == Access::Ok && old == Some(Access::Failing) {
@@ -435,22 +551,35 @@ fn board_rows(store: &Store) -> Result<Vec<BoardRow>> {
         .collect())
 }
 
-fn tool_rows(store: &Store) -> Result<Vec<ToolRow>> {
+fn tool_rows(store: &Store, values: &ModelRc<slint::SharedString>) -> Result<Vec<ToolRow>> {
     let known = store.tools()?;
+    let waiting = store.state("pagerduty_waiting")?.and_then(|t| t.parse().ok()).is_some_and(|t: i64| t > now());
+    let lacks = store.state("pagerduty_lacks")?.filter(|t| !t.is_empty());
     Ok(Tool::ALL
         .into_iter()
         .map(|tool| {
             let state = known.iter().find(|t| t.tool == tool);
             let access = state.map(|t| t.access);
             let off = state.is_some_and(|t| t.enabled == Some(false));
+            let web = tool == Tool::PagerDuty;
             let command = access.and_then(|a| tool.command(a)).filter(|_| !off).unwrap_or_default();
             ToolRow {
                 name: tool.name().into(),
-                service: format!("{} ({})", tool.service(), tool.name()).into(),
+                service: if web { tool.service().into() } else { format!("{} ({})", tool.service(), tool.name()).into() },
+                steps: if web { pagerduty::STEPS } else { "" }.into(),
+                values: if web { values.clone() } else { ModelRc::default() },
+                connected: web && access == Some(Access::Ok),
+                waiting: web && waiting,
                 purpose: tool.purpose().into(),
-                status: if off { "Off" } else { access.map_or("Checking…", Access::label) }.into(),
+                status: match access {
+                    _ if off => "Off",
+                    Some(Access::Ok) if web => "Connected",
+                    Some(Access::Missing) if web => "Not set up",
+                    _ => access.map_or("Checking…", Access::label),
+                }
+                .into(),
                 // Signed out and missing speak for themselves.
-                problem: state.filter(|t| t.access == Access::Failing).and_then(|t| t.problem.clone()).unwrap_or_default().into(),
+                problem: state.filter(|t| t.access == Access::Failing).and_then(|t| t.problem.clone()).or(lacks.clone().filter(|_| web)).unwrap_or_default().into(),
                 command: command.into(),
                 fix: match access {
                     _ if off => "",
@@ -560,6 +689,7 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     ui.set_interval(INTERVALS.iter().position(|i| i.0 * 60 == every).map_or(-1, |i| i as i32));
     let inbox = Inbox::wanted(&s.store).unwrap_or(Inbox::Read);
     ui.set_inbox(Inbox::ALL.iter().position(|c| c.0 == inbox).map_or(-1, |i| i as i32));
+    ui.set_pd_region(pagerduty::region(&s.store).unwrap_or(0) as i32);
     let last = s.store.state("github_last_sync").ok().flatten().and_then(|t| t.parse().ok());
     ui.set_last_check(last.map(|t| format!("Last checked {}.", when::show(t))).unwrap_or_default().into());
     ui.set_ai_intake(intake::enabled(&s.store).unwrap_or(false));
@@ -580,7 +710,7 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     ui.set_auto_update(s.store.state("auto_update").ok().flatten().is_none_or(|v| v != "off"));
     ui.set_update_ready(s.store.state("update_ready").ok().flatten().unwrap_or_default().into());
     ui.set_update_status(s.store.state("update_status").ok().flatten().unwrap_or_default().into());
-    match (tool_rows(&s.store), s.store.tools()) {
+    match (tool_rows(&s.store, &s.values), s.store.tools()) {
         (Ok(rows), Ok(known)) => {
             // Replace the lists only after a change, so that focus stays where it is.
             if !ui.get_tools().iter().eq(rows.iter().cloned()) {

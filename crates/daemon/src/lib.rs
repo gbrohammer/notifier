@@ -10,7 +10,7 @@ mod tray_native;
 mod window;
 
 use anyhow::{Context, Result};
-use notifier_core::{ai, autostart, groups, inbox, intake, notes, update};
+use notifier_core::{ai, autostart, done, groups, intake, notes, update};
 use notifier_core::config::{self, Config};
 use notifier_core::model::{Fresh, Kind};
 use notifier_core::store::Store;
@@ -103,7 +103,7 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
         }
     })?;
     let mut gh = Health::new(Tool::Gh);
-    let mut others = [Health::new(Tool::Twg), Health::new(Tool::Claude)];
+    let mut others = [Health::new(Tool::Twg), Health::new(Tool::Claude), Health::new(Tool::PagerDuty)];
     loop {
         // Wall-clock times, so that a laptop waking from sleep checks at once.
         let now = notifier_core::now();
@@ -160,8 +160,8 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
             Ok(store.tools()?.iter().any(|t| t.tool == tool && matches!(t.access, Access::Ok | Access::Failing | Access::Unknown) && t.enabled != Some(false)))
         };
         let (atlassian, claude) = (ready(Tool::Twg)?, ready(Tool::Claude)?);
-        if now >= next_inbox && !store.tool_is_off(Tool::Gh)? && !store.ticked_off()?.is_empty() && let Err(e) = inbox::tidy(&store, &config) {
-            eprintln!("GitHub notifications: {e:#}");
+        if now >= next_inbox && !store.ticked_off()?.is_empty() && let Err(e) = done::after(done::PROVIDERS, &store, &config) {
+            eprintln!("after a finished task: {e:#}");
             next_inbox = now + every;
         }
         if due && atlassian {

@@ -6,18 +6,24 @@ pub mod autostart;
 pub mod boards;
 pub mod config;
 pub mod derive;
+pub mod done;
 pub mod github;
 pub mod groups;
 pub mod inbox;
 pub mod intake;
+pub mod mcp;
 pub mod model;
 pub mod notes;
+pub mod pagerduty;
+pub mod secret;
+pub mod signin;
 pub mod store;
 pub mod sync;
 pub mod tickets;
 pub mod tools;
 pub mod update;
 pub mod view;
+pub mod web;
 pub mod when;
 
 /// Current time in Unix seconds.
