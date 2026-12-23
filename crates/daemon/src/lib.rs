@@ -1,6 +1,7 @@
 //! Background service: polls GitHub, shows popups, and reminds.
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(any(windows, test))]
+#[cfg(any(windows, test))]
 mod badge;
 mod popup;
 #[cfg(target_os = "linux")]

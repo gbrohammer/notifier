@@ -1,5 +1,5 @@
 //! The red number on the tray icon: tasks with news that was not looked at yet, so that a
-//! missed popup is not lost.
+//! missed popup is not lost. Linux draws its own, see `tray`.
 
 /// Pixels on each side.
 pub const SIZE: usize = 28;

@@ -8,62 +8,18 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          # The oldest system available, so that the program also runs on older ones.
-          - { os: ubuntu-22.04, file: Notifier-linux-x86_64.AppImage }
-          - { os: windows-2025, file: Notifier-windows-x86_64.exe }
-          # An Intel machine builds for both kinds of Mac, and there are more of those free.
-          - { os: macos-15-intel, file: Notifier-macos-universal.zip }
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
+  tag:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check that the tag matches the version
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --locked
-      - name: Linux
-        if: runner.os == 'Linux'
-        env:
-          NOTIFIER_RPATH: $ORIGIN/../lib
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy imagemagick libxkbcommon-x11-0 libxcb-xkb1 libxcursor1 libxi6 libxrender1 libxfixes3 libxext6
-          cargo build --release --locked -p notifier
-          packaging/linux.sh target/release/notifier "${{ matrix.file }}"
-          ./"${{ matrix.file }}" --appimage-extract-and-run --version
-      - name: Windows
-        if: runner.os == 'Windows'
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: |
-          cargo build --release --locked -p notifier --target x86_64-pc-windows-msvc
-          cp target/x86_64-pc-windows-msvc/release/notifier.exe "${{ matrix.file }}"
-      - name: macOS
-        if: runner.os == 'macOS'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "12.0"
-        run: |
-          rustup target add x86_64-apple-darwin aarch64-apple-darwin
-          cargo build --release --locked -p notifier --target aarch64-apple-darwin --target x86_64-apple-darwin
-          lipo -create -output notifier target/{aarch64,x86_64}-apple-darwin/release/notifier
-          packaging/macos.sh notifier "${GITHUB_REF_NAME#v}" out
-          out/Notifier.app/Contents/MacOS/notifier --version
-          ditto -c -k --keepParent out/Notifier.app "${{ matrix.file }}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.file }}
-          path: ${{ matrix.file }}
-          if-no-files-found: error
+  all:
+    uses: ./.github/workflows/build.yml
   publish:
-    needs: build
+    needs: [tag, all]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

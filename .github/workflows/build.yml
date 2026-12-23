@@ -1,0 +1,79 @@
+# Tests and builds every system at the same time. Runs on main as well, because a release can
+# only use what main has cached.
+name: Build
+on:
+  workflow_call:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest system available, so that the program also runs on older ones.
+          - { os: ubuntu-22.04, file: Notifier-linux-x86_64.AppImage }
+          - { os: windows-2025, file: Notifier-windows-x86_64.exe }
+          # An Intel machine builds for both kinds of Mac, and there are more of those free.
+          - { os: macos-15-intel, file: Notifier-macos-universal.zip }
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.os == 'windows-2025' && '-C target-feature=+crt-static' || '' }}
+      NOTIFIER_RPATH: ${{ matrix.os == 'ubuntu-22.04' && '$ORIGIN/../lib' || '' }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Linux
+        if: runner.os == 'Linux'
+        run: |
+          (sudo apt-get update -q && sudo apt-get install -qy imagemagick libxkbcommon-x11-0 libxcb-xkb1 libxcursor1 libxi6 libxrender1 libxfixes3 libxext6) &
+          cargo build --release --locked -p notifier
+          wait $!
+          packaging/linux.sh target/release/notifier "${{ matrix.file }}"
+          ./"${{ matrix.file }}" --appimage-extract-and-run --version
+      - name: Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked -p notifier --target x86_64-pc-windows-msvc
+          cp target/x86_64-pc-windows-msvc/release/notifier.exe "${{ matrix.file }}"
+      - name: macOS
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          cargo build --release --locked -p notifier --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create -output notifier target/{aarch64,x86_64}-apple-darwin/release/notifier
+          packaging/macos.sh notifier "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" out
+          out/Notifier.app/Contents/MacOS/notifier --version
+          ditto -c -k --keepParent out/Notifier.app "${{ matrix.file }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
