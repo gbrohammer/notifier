@@ -1,12 +1,12 @@
 //! The task window: design A, on the right of the main screen.
 
 use anyhow::{Context, Result};
-use notifier_core::model::{Category, Kind, Status};
+use notifier_core::model::{Category, Kind, Status, Task};
 use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
 use notifier_core::config::Config;
 use notifier_core::tools::{Access, Tool};
-use notifier_core::{autostart, config, groups, now, open_url, tools, update, when};
+use notifier_core::{autostart, config, groups, notes, now, open_url, tools, update, when};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
@@ -29,7 +29,8 @@ struct State {
     store: Store,
     open: Option<i64>,
     open_groups: HashSet<i64>,
-    show_done: bool,
+    /// Show done and snoozed tasks, not the open ones.
+    away: bool,
     /// What is on screen, to redraw only after a change.
     shown: String,
 }
@@ -55,7 +56,9 @@ pub fn run(args: &[String]) -> Result<()> {
         ["--task", id] => id.parse().ok(),
         _ => None,
     };
-    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), show_done: false, shown: String::new() }));
+    // A popup can be about a task that just ended.
+    let away = open.and_then(|id| store.task(id).ok()).is_some_and(|t| view::section(&t, now()).is_some());
+    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, shown: String::new() }));
     ui.set_setup(setup);
     ui.set_first_run(first_run && !general);
     ui.set_section(i32::from(general));
@@ -150,7 +153,10 @@ pub fn run(args: &[String]) -> Result<()> {
     let r = run.clone();
     ui.on_toggle_done(move || {
         r(&|s| {
-            s.show_done = !s.show_done;
+            s.away = !s.away;
+            if let Some(old) = s.open.take() {
+                s.store.mark_read(old)?;
+            }
             Ok(())
         })
     });
@@ -193,6 +199,8 @@ pub fn run(args: &[String]) -> Result<()> {
     });
     ui.set_version(update::VERSION.into());
     ui.set_can_update(update::supported());
+    let r = run.clone();
+    ui.on_set_ai_notes(move |on| r(&|s| s.store.set_state("ai_notes", if on { "on" } else { "off" })));
     let r = run.clone();
     ui.on_set_ai_groups(move |on| r(&|s| s.store.set_state("ai_groups", if on { "on" } else { "off" })));
     let r = run.clone();
@@ -405,6 +413,8 @@ fn place(ui: &Main, window: &winit::window::Window) {
 
 fn refresh(ui: &Main, state: &RefCell<State>) {
     let mut s = state.borrow_mut();
+    ui.set_away(s.away);
+    ui.set_ai_notes(notes::enabled(&s.store).unwrap_or(false));
     ui.set_ai_groups(groups::enabled(&s.store).unwrap_or(false));
     ui.set_auto_update(s.store.state("auto_update").ok().flatten().is_none_or(|v| v != "off"));
     ui.set_update_status(s.store.state("update_status").ok().flatten().unwrap_or_default().into());
@@ -451,22 +461,31 @@ fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
 
 fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
     let now = now();
-    let (mut needs, mut done) = (0, 0);
+    let (mut needs, mut done, mut snoozed) = (0, 0, 0);
+    let all = s.store.tasks()?;
+    for t in &all {
+        match view::section(t, now) {
+            None => needs += usize::from(view::needs_you(t, &s.store.events(t.id)?)),
+            Some(view::Section::Snoozed) => snoozed += 1,
+            Some(_) => done += 1,
+        }
+    }
+    let shown: Vec<(Option<view::Section>, Task)> = if s.away {
+        view::put_away(all, now).into_iter().map(|(section, t)| (Some(section), t)).collect()
+    } else {
+        all.into_iter().filter(|t| view::section(t, now).is_none()).map(|t| (None, t)).collect()
+    };
     let mut out = vec![];
     let mut group_of = vec![];
-    for t in s.store.tasks()? {
+    let mut last = None;
+    for (section, t) in shown {
         let is_done = t.status == Status::Done;
-        done += usize::from(is_done);
-        let snoozed = t.snoozed_until.is_some_and(|u| u > now);
-        if (is_done || snoozed) && !s.show_done {
-            continue;
-        }
+        let first_of = section.filter(|x| last.replace(*x) != Some(*x));
         let events = s.store.events(t.id)?;
-        needs += usize::from(!snoozed && view::needs_you(&t, &events));
         let open = s.open == Some(t.id);
         let (badge, tone) = view::badge(&events).map_or((0, 0), |(n, tone)| (n as i32, tone_number(tone)));
         let mut status = t.status.label().to_string();
-        if snoozed {
+        if section == Some(view::Section::Snoozed) {
             status += &format!(", snoozed until {}", when::show(t.snoozed_until.unwrap_or(now)));
         }
         if let Some(d) = t.due_at {
@@ -479,7 +498,9 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
         out.push(TaskRow {
             id: t.id as i32,
             title: t.title.as_str().into(),
-            line: view::line(&t, &events).unwrap_or_default().into(),
+            line: if section.is_some() { view::away_line(&t, &events) } else { view::line(&t, &events).unwrap_or_default() }.into(),
+            section: first_of.map(|x| x.label()).unwrap_or_default().into(),
+            away: section.is_some(),
             status: format!("{}, {}", category.label(), lower(&status)).into(),
             category: Category::ALL.iter().position(|c| *c == category).unwrap_or(0) as i32,
             badge,
@@ -496,9 +517,10 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
             links: model(links.iter().map(|l| LinkRow { name: l.reference.as_str().into(), url: l.url.as_str().into() }).collect()),
         });
     }
-    let footer = if s.show_done { "Hide done and snoozed".into() } else { format!("Show done ({done}) and snoozed") };
-    let out = if groups::enabled(&s.store)? { grouped(s, out, &group_of)? } else { out };
-    Ok((view::headline(needs), footer, out))
+    let footer = if s.away { "Back to open tasks".into() } else { format!("Show snoozed ({snoozed}) and done ({done})") };
+    let headline = if s.away { "Snoozed and done".into() } else { view::headline(needs) };
+    let out = if groups::enabled(&s.store)? && !s.away { grouped(s, out, &group_of)? } else { out };
+    Ok((headline, footer, out))
 }
 
 /// Put the tasks of a group behind one row, at the place of the first and so most urgent one.

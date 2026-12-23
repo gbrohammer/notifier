@@ -91,6 +91,14 @@ ALTER TABLE tasks ADD COLUMN group_id INTEGER REFERENCES groups(id) ON DELETE SE
 ALTER TABLE tasks ADD COLUMN group_fixed INTEGER NOT NULL DEFAULT 0;
 ";
 
+const SCHEMA_4: &str = "
+ALTER TABLE tasks ADD COLUMN done_at INTEGER;
+ALTER TABLE tasks ADD COLUMN done_by_user INTEGER;
+ALTER TABLE tasks ADD COLUMN note TEXT;
+ALTER TABLE tasks ADD COLUMN note_for TEXT;
+UPDATE tasks SET done_at = updated_at WHERE status = 'done';
+";
+
 pub struct Store {
     db: Connection,
 }
@@ -107,6 +115,10 @@ fn read_task(r: &Row) -> rusqlite::Result<Task> {
         ready: r.get("ready")?,
         group_id: r.get("group_id")?,
         group_fixed: r.get("group_fixed")?,
+        done_at: r.get("done_at")?,
+        done_by_user: r.get("done_by_user")?,
+        note: r.get("note")?,
+        note_for: r.get("note_for")?,
     })
 }
 
@@ -135,7 +147,7 @@ impl Store {
         db.pragma_update(None, "cache_size", -512)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 3, "the database was made by a newer version of notifier");
+        ensure!(version <= 4, "the database was made by a newer version of notifier");
         if version < 1 {
             tx.execute_batch(SCHEMA_1)?;
         }
@@ -144,7 +156,10 @@ impl Store {
         }
         if version < 3 {
             tx.execute_batch(SCHEMA_3)?;
-            tx.pragma_update(None, "user_version", 3)?;
+        }
+        if version < 4 {
+            tx.execute_batch(SCHEMA_4)?;
+            tx.pragma_update(None, "user_version", 4)?;
         }
         tx.commit()?;
         Ok(Store { db })
@@ -316,13 +331,13 @@ impl Store {
         }
         if done && (reopened || fresh.iter().any(|f| f.kind.needs_you())) {
             let back = if own_open { Status::InProgress } else { Status::Todo };
-            set_status(&tx, task_id, back, now)?;
+            set_status(&tx, task_id, back, false, now)?;
         } else if !done && waiting == 0 && !own_open {
             // Only tasks made from GitHub close by themselves, and only when nothing else on
             // them is open.
             let auto: bool = tx.query_row("SELECT auto FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))?;
             if auto {
-                set_status(&tx, task_id, Status::Done, now)?;
+                set_status(&tx, task_id, Status::Done, false, now)?;
                 fresh.push(news(Kind::Closed, "Finished", &item.url));
             }
         }
@@ -472,7 +487,7 @@ impl Store {
     pub fn set_status(&mut self, id: i64, status: Status, now: i64) -> Result<Task> {
         self.task(id)?;
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        set_status(&tx, id, status, now)?;
+        set_status(&tx, id, status, true, now)?;
         if status == Status::Done {
             tx.execute("UPDATE events SET read = 1 WHERE task_id = ?1", [id])?;
             // Mentions and requested changes are dealt with. States clear when GitHub says so.
@@ -483,6 +498,25 @@ impl Store {
         }
         tx.commit()?;
         self.task(id)
+    }
+
+    // --- notes
+
+    /// Pages on GitHub that belong to a task.
+    pub fn items_of(&self, task: i64) -> Result<Vec<String>> {
+        let mut q = self.db.prepare("SELECT node_id FROM items WHERE task_id = ?1 ORDER BY node_id")?;
+        Ok(q.query_map([task], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Changes when one of those pages does.
+    pub fn items_version(&self, task: i64) -> Result<String> {
+        let sql = "SELECT coalesce(max(updated_at), '') FROM items WHERE task_id = ?1";
+        Ok(self.db.query_row(sql, [task], |r| r.get(0))?)
+    }
+
+    pub fn set_note(&self, id: i64, note: &str, about: &str) -> Result<()> {
+        self.db.execute("UPDATE tasks SET note = ?2, note_for = ?3 WHERE id = ?1", [&id.to_string(), note, about])?;
+        Ok(())
     }
 
     // --- groups
@@ -627,10 +661,12 @@ fn add_link(tx: &Transaction, task_id: i64, kind: &str, reference: &str, url: &s
     Ok(())
 }
 
-fn set_status(tx: &Transaction, id: i64, status: Status, now: i64) -> Result<()> {
+fn set_status(tx: &Transaction, id: i64, status: Status, by_user: bool, now: i64) -> Result<()> {
+    let done = status == Status::Done;
     tx.execute(
-        "UPDATE tasks SET status = ?2, updated_at = ?3, snoozed_until = NULL WHERE id = ?1",
-        params![id, status.as_str(), now],
+        "UPDATE tasks SET status = ?2, updated_at = ?3, snoozed_until = NULL, done_at = ?4, done_by_user = ?5, note = NULL
+         WHERE id = ?1",
+        params![id, status.as_str(), now, done.then_some(now), done.then_some(by_user)],
     )?;
     Ok(())
 }
@@ -837,6 +873,30 @@ mod tests {
         assert_eq!((of(&s, 1), of(&s, 4)), (None, None));
         s.set_groups(&[]).unwrap();
         assert!(s.groups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn notes_are_asked_for_once_per_state() {
+        use crate::notes::wanted;
+        let mut s = Store::in_memory().unwrap();
+        s.apply(&item(1), true, &[], &[], false, NOW).unwrap();
+        s.add_task("Without a page", None, NOW).unwrap();
+        assert!(wanted(&s, NOW).unwrap().is_empty());
+        s.set_status(1, Status::Done, NOW).unwrap();
+        s.set_status(2, Status::Done, NOW).unwrap();
+        let w = wanted(&s, NOW).unwrap();
+        assert_eq!((w.len(), w[0].0.id, w[0].0.done_by_user), (1, 1, Some(true)));
+        s.set_note(1, "Merged.", &w[0].1).unwrap();
+        assert!(wanted(&s, NOW).unwrap().is_empty());
+        // Opened again and snoozed: another question, and one more when the page changes.
+        s.set_status(1, Status::Todo, NOW).unwrap();
+        assert_eq!(s.task(1).unwrap().note, None);
+        s.snooze(1, UNTIL_CHANGE).unwrap();
+        let w = wanted(&s, NOW).unwrap();
+        s.set_note(1, "Waits for Ann.", &w[0].1).unwrap();
+        assert!(wanted(&s, NOW).unwrap().is_empty());
+        s.apply(&Item { updated_at: "2".into(), ..item(1) }, true, &[], &[], false, NOW).unwrap();
+        assert_eq!(wanted(&s, NOW).unwrap().len(), 1);
     }
 
     #[test]

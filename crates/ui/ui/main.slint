@@ -9,6 +9,10 @@ export struct TaskRow {
     needs: [EventRow], updates: [EventRow], links: [LinkRow],
     /// A group of tasks: its id is negative, and its tasks follow it while it is open.
     group: bool,
+    /// Shown above the row, for the first of its kind.
+    section: string,
+    /// Done or snoozed.
+    away: bool,
     /// Shown inside an open group.
     child: bool,
 }
@@ -147,6 +151,10 @@ component Task inherits Rectangle {
     background: t.open && !t.group ? Look.raised : head.hover ? Look.raised : transparent;
     VerticalLayout {
         Rectangle { height: 1px; background: Look.rule; }
+        if root.t.section != "": Rectangle {
+            height: 40px; background: Look.ground;
+            Text { x: 20px; y: 16px; text: root.t.section; font-size: 13px; font-weight: 600; color: Look.soft; }
+        }
         head := Focusable {
             label: root.t.title + ". " + root.t.line + (root.t.badge > 0 ? ". " + root.t.badge + " new" : "");
             clicked => { root.toggle(); }
@@ -156,7 +164,7 @@ component Task inherits Rectangle {
                 VerticalLayout {
                     horizontal-stretch: 1; spacing: 3px; alignment: center;
                     Text { text: root.t.title; font-size: 15px; font-weight: 600; color: Look.ink; wrap: word-wrap; }
-                    if (root.t.group || !root.t.open) && root.t.line != "": Text { text: root.t.line; font-size: 13px; color: Look.soft; wrap: root.t.group ? word-wrap : no-wrap; overflow: root.t.group ? clip : elide; }
+                    if (root.t.group || root.t.away || !root.t.open) && root.t.line != "": Text { text: root.t.line; font-size: 13px; color: Look.soft; wrap: root.t.group || root.t.away ? word-wrap : no-wrap; overflow: root.t.group || root.t.away ? clip : elide; }
                 }
                 if root.t.progress >= 0: VerticalLayout {
                     alignment: center;
@@ -178,11 +186,15 @@ component Task inherits Rectangle {
         if root.t.open && root.t.group: HorizontalLayout {
             padding-left: 56px; padding-bottom: 14px; spacing: 8px; alignment: start;
             SnoozeButton { choices: root.snooze-choices; picked(i) => { root.snooze(i); } }
-            Btn { label: "Ungroup"; clicked => { root.act("ungroup"); } }
+            Btn { label: "Ungroup all"; clicked => { root.act("ungroup"); } }
         }
         if root.t.open && !root.t.group: VerticalLayout {
             padding-left: root.t.child ? 76px : 56px; padding-right: 20px; padding-bottom: 18px; spacing: 14px;
-            Text { text: root.t.status; font-size: 13px; color: Look.soft; }
+            HorizontalLayout {
+                spacing: 12px;
+                Text { horizontal-stretch: 1; text: root.t.status; font-size: 13px; color: Look.soft; wrap: word-wrap; vertical-alignment: center; }
+                if root.t.child: Btn { label: "Ungroup"; clicked => { root.act("leave"); } }
+            }
             if root.t.needs.length > 0: VerticalLayout {
                 Heading { text: "Needs you"; }
                 for e in root.t.needs: Event { data: e; clicked => { root.visit(e.url); } }
@@ -206,7 +218,6 @@ component Task inherits Rectangle {
                 if !root.t.done && !root.t.started: Btn { label: "Start"; clicked => { root.act("start"); } }
                 if !root.t.done: SnoozeButton { choices: root.snooze-choices; picked(i) => { root.snooze(i); } }
                 if !root.t.done: Btn { label: "Done"; clicked => { root.act("done"); } }
-                if root.t.child: Btn { label: "Take out"; clicked => { root.act("leave"); } }
                 if root.t.done: Btn { label: "Reopen"; clicked => { root.act("todo"); } }
             }
         }
@@ -305,6 +316,8 @@ component MenuItem inherits Focusable {
 export component Main inherits Window {
     in property <string> headline;
     in property <string> footer;
+    /// Shows what is done or snoozed, not the open tasks.
+    in property <bool> away;
     in property <string> problem;
     in property <[TaskRow]> tasks;
     callback add(string);
@@ -324,6 +337,8 @@ export component Main inherits Window {
     in-out property <int> section;
     in property <bool> autostart;
     callback set-autostart(bool);
+    in property <bool> ai-notes;
+    callback set-ai-notes(bool);
     in property <bool> ai-groups;
     callback set-ai-groups(bool);
     in property <string> version;
@@ -398,6 +413,10 @@ export component Main inherits Window {
                             title: "Group related tasks"; text: "Claude puts tasks that belong together in one row. Titles of open tasks are sent to it.";
                             on: root.ai-groups; changed-to(on) => { root.set-ai-groups(on); }
                         }
+                        if root.section == 1: SwitchCard {
+                            title: "Sum up done and snoozed tasks"; text: "Claude writes how a task ended or what it waits for. Its title, reviews and last comments are sent to it.";
+                            on: root.ai-notes; changed-to(on) => { root.set-ai-notes(on); }
+                        }
                         if root.section == 1 && root.can-update: SwitchCard {
                             title: "Update automatically"; text: "Installs new releases from GitHub, checked once a day.";
                             on: root.auto-update; changed-to(on) => { root.set-auto-update(on); }
@@ -423,7 +442,7 @@ export component Main inherits Window {
                     GearButton { count: root.alerts; clicked => { root.show-setup(true); } }
                     CloseButton { clicked => { root.dismiss(); } }
                 }
-                input := LineEdit {
+                if !root.away: LineEdit {
                     height: 44px; font-size: 14px; placeholder-text: "Add a task";
                     accepted(text) => { root.add(text); self.text = ""; }
                 }

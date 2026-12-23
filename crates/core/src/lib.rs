@@ -8,6 +8,7 @@ pub mod derive;
 pub mod github;
 pub mod groups;
 pub mod model;
+pub mod notes;
 pub mod store;
 pub mod sync;
 pub mod tickets;

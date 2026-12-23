@@ -69,6 +69,67 @@ pub fn line(task: &Task, events: &[StoredEvent]) -> Option<String> {
         .map(|e| e.text.clone())
 }
 
+/// Where a task belongs in the list of finished and snoozed tasks, in the order shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Section {
+    Snoozed,
+    DoneToday,
+    DoneThisWeek,
+    DoneEarlier,
+}
+
+impl Section {
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Snoozed => "Snoozed",
+            Section::DoneToday => "Done today",
+            Section::DoneThisWeek => "Done in the last 7 days",
+            Section::DoneEarlier => "Done earlier",
+        }
+    }
+}
+
+/// None for a task that is open now.
+pub fn section(task: &Task, now: i64) -> Option<Section> {
+    if task.status == Status::Done {
+        let days = when::days_ago(task.done_at.unwrap_or(0), now);
+        Some(match days {
+            ..=0 => Section::DoneToday,
+            1..=7 => Section::DoneThisWeek,
+            _ => Section::DoneEarlier,
+        })
+    } else {
+        task.snoozed_until.is_some_and(|u| u > now).then_some(Section::Snoozed)
+    }
+}
+
+/// Finished and snoozed tasks: what wakes first, then what ended last.
+pub fn put_away(tasks: Vec<Task>, now: i64) -> Vec<(Section, Task)> {
+    let mut out: Vec<_> = tasks.into_iter().filter_map(|t| section(&t, now).map(|s| (s, t))).collect();
+    out.sort_by_key(|(s, t)| (*s, if *s == Section::Snoozed { t.snoozed_until.unwrap_or(0) } else { -t.done_at.unwrap_or(0) }));
+    out
+}
+
+/// The line under such a task: how it ended, or until when it waits and for what.
+pub fn away_line(task: &Task, events: &[StoredEvent]) -> String {
+    let note = task.note.clone().filter(|n| !n.is_empty());
+    if task.status == Status::Done {
+        return note.unwrap_or_else(|| {
+            match task.done_by_user {
+                Some(true) => "You marked it as done.",
+                Some(false) => "Closed by itself, nothing was asked of you any more.",
+                None => "Done.",
+            }
+            .into()
+        });
+    }
+    let until = format!("Waits until {}.", when::show(task.snoozed_until.unwrap_or(0)));
+    match note.or_else(|| line(task, events)) {
+        Some(why) => format!("{until} {why}"),
+        None => until,
+    }
+}
+
 /// Repeats of the same thing, shown as one row.
 pub struct Row<'a> {
     pub event: &'a StoredEvent,
@@ -109,7 +170,7 @@ mod tests {
     #[test]
     fn category_follows_a_pull_request() {
         let e = |kind, resolved| StoredEvent { kind, text: String::new(), url: String::new(), at: 0, read: true, resolved };
-        let mut t = Task { id: 1, title: String::new(), status: Status::InProgress, due_at: None, snoozed_until: None, category: None, mine: true, ready: false, group_id: None, group_fixed: false };
+        let mut t = Task { status: Status::InProgress, mine: true, ..Task::default() };
         assert_eq!(category(&t, &[]), Category::Coding);
         assert_eq!(category(&t, &[e(Kind::BuildFailed, false)]), Category::Fix);
         assert_eq!(category(&t, &[e(Kind::BuildFailed, true)]), Category::Coding);
@@ -124,6 +185,28 @@ mod tests {
         assert_eq!(category(&t, &[e(Kind::Assigned, false)]), Category::Ticket);
         t.category = Some(Category::Testing);
         assert_eq!(category(&t, &[e(Kind::Mention, false)]), Category::Testing);
+    }
+
+    #[test]
+    fn put_away_tasks_are_in_order() {
+        let now = crate::now();
+        let done = |id, at, by| Task { id, status: Status::Done, done_at: Some(at), done_by_user: by, ..Task::default() };
+        let snoozed = |id, until| Task { id, snoozed_until: Some(until), ..Task::default() };
+        let all = vec![
+            done(1, now - 40 * 86400, None),
+            done(2, now, Some(true)),
+            snoozed(3, when::UNTIL_CHANGE),
+            snoozed(4, now + 60),
+            snoozed(5, now - 60),
+            done(6, now - 3 * 86400, Some(false)),
+        ];
+        let out: Vec<_> = put_away(all.clone(), now).iter().map(|(s, t)| (*s, t.id)).collect();
+        use Section::*;
+        assert_eq!(out, [(Snoozed, 4), (Snoozed, 3), (DoneToday, 2), (DoneThisWeek, 6), (DoneEarlier, 1)]);
+        assert_eq!(away_line(&all[2], &[]), "Waits until something changes.");
+        assert_eq!(away_line(&all[1], &[]), "You marked it as done.");
+        let noted = Task { note: Some("Ann merged it.".into()), ..all[1].clone() };
+        assert_eq!(away_line(&noted, &[]), "Ann merged it.");
     }
 
     fn event(kind: Kind, text: &str, read: bool, resolved: bool) -> StoredEvent {

@@ -8,7 +8,7 @@ mod tray_native;
 mod window;
 
 use anyhow::{Context, Result};
-use notifier_core::{ai, autostart, groups, update};
+use notifier_core::{ai, autostart, groups, notes, update};
 use notifier_core::config::{self, Config};
 use notifier_core::model::{Fresh, Kind};
 use notifier_core::store::Store;
@@ -23,6 +23,7 @@ const RESTARTED: &str = "NOTIFIER_RESTARTED";
 const UPDATE_EVERY: i64 = 86400;
 /// At most this often, so that a busy hour does not cost a question per task.
 const GROUPS_EVERY: i64 = 600;
+const NOTES_EVERY: i64 = 60;
 const MAX_WAIT: i64 = 15 * 60;
 /// How often to ask the other tools whether they are signed in, and how often while one is not.
 const ACCESS_EVERY: i64 = 3600;
@@ -92,6 +93,7 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) 
     let mut next_sync = 0;
     let mut next_clean = 0;
     let mut next_groups = 0;
+    let mut next_notes = 0;
     let mut next_access = 0;
     // Not at once: at login the network may not be up yet.
     let mut next_update = notifier_core::now() + 120;
@@ -152,6 +154,14 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) 
             if let Err(e) = groups::update(&mut store, &config) {
                 eprintln!("grouping: {e:#}");
                 next_groups = now + 3600;
+            }
+        }
+        let github = !store.tool_is_off(Tool::Gh)? && failures == 0;
+        if now >= next_notes && claude && github && notes::enabled(&store)? && !notes::wanted(&store, now)?.is_empty() {
+            next_notes = now + NOTES_EVERY;
+            if let Err(e) = notes::update(&mut store, &config, now) {
+                eprintln!("notes: {e:#}");
+                next_notes = now + 3600;
             }
         }
         let asked = store.state("update_now")?.is_some_and(|s| s == "1");

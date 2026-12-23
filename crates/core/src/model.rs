@@ -81,8 +81,9 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Status {
+    #[default]
     Todo,
     InProgress,
     Waiting,
@@ -186,7 +187,7 @@ pub struct Event {
     pub handled: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Task {
     pub id: i64,
     pub title: String,
@@ -202,6 +203,13 @@ pub struct Task {
     pub group_id: Option<i64>,
     /// The user took it out of a group, so it stays out.
     pub group_fixed: bool,
+    pub done_at: Option<i64>,
+    /// False when it closed by itself. None for tasks from before this was kept.
+    pub done_by_user: Option<bool>,
+    /// How it ended or what it waits for, see [`crate::notes`].
+    pub note: Option<String>,
+    /// The state that the note is about.
+    pub note_for: Option<String>,
 }
 
 #[derive(Debug, Clone)]

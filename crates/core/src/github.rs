@@ -14,7 +14,7 @@ query($ids: [ID!]!) { nodes(ids: $ids) {
     author { login __typename } repository { nameWithOwner }
     assignees(first: 20) { nodes { login } }
     comments(last: 30) { nodes { ...C } } }
-  ... on PullRequest { number title url state body createdAt updatedAt headRefName mergeStateStatus reviewDecision isDraft
+  ... on PullRequest { number title url state body createdAt updatedAt headRefName mergeStateStatus reviewDecision isDraft mergedBy { login }
     author { login __typename } repository { nameWithOwner }
     assignees(first: 20) { nodes { login } }
     comments(last: 30) { nodes { ...C } }
@@ -67,6 +67,7 @@ pub struct Item {
     pub url: String,
     pub open: bool,
     pub merged: bool,
+    pub merged_by: Option<String>,
     /// Approved, checks passed and no conflicts.
     pub ready: bool,
     pub body: String,
@@ -189,6 +190,11 @@ impl GitHub<'_> {
             .collect())
     }
 
+    /// Name of the signed-in user.
+    pub fn login(&self) -> Result<String> {
+        Ok(text(&self.graphql("query { viewer { login } }", json!({}))?["viewer"]["login"]))
+    }
+
     /// Read full details. Items the user can no longer see are left out.
     pub fn details(&self, ids: &[String]) -> Result<Vec<Item>> {
         let mut out = vec![];
@@ -265,6 +271,7 @@ pub fn parse_item(n: &Value) -> Option<Item> {
         url: text(&n["url"]),
         open: n["state"] == "OPEN",
         merged: n["state"] == "MERGED",
+        merged_by: n["mergedBy"]["login"].as_str().map(Into::into),
         ready: n["state"] == "OPEN"
             && n["isDraft"] == false
             && n["reviewDecision"] == "APPROVED"

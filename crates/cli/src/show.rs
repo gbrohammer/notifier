@@ -39,6 +39,9 @@ pub fn list(store: &Store, all: bool) -> Result<()> {
     let mut out = String::new();
     let (mut needs, mut hidden) = (0, 0);
     for t in store.tasks()? {
+        if all && view::section(&t, now).is_some() {
+            continue;
+        }
         let snoozed = t.snoozed_until.is_some_and(|u| u > now);
         if !all && (t.status == Status::Done || snoozed) {
             hidden += i32::from(snoozed && t.status != Status::Done);
@@ -48,9 +51,6 @@ pub fn list(store: &Store, all: bool) -> Result<()> {
         needs += usize::from(view::needs_you(&t, &events));
         out += &format!("{:>4}  {}  {}\n", t.id, paint(BOLD, &t.title), badge(&events));
         let mut second = t.status.label().to_string();
-        if snoozed {
-            second += &format!(", snoozed until {}", when::show(t.snoozed_until.unwrap_or(now)));
-        }
         if let Some(l) = view::line(&t, &events) {
             second += &format!(" · {l}");
         }
@@ -62,6 +62,9 @@ pub fn list(store: &Store, all: bool) -> Result<()> {
     if hidden > 0 {
         out += &format!("\n{hidden} snoozed, shown with --all\n");
     }
+    if all {
+        out += &away_text(store)?;
+    }
     match store.state("github_last_sync")?.and_then(|s| s.parse::<i64>().ok()) {
         None => out += "\nGitHub has not been checked yet. Run: notifier sync\n",
         Some(at) if now - at > 1800 => {
@@ -70,6 +73,22 @@ pub fn list(store: &Store, all: bool) -> Result<()> {
         _ => {}
     }
     print(&out)
+}
+
+fn away_text(store: &Store) -> Result<String> {
+    let mut out = String::new();
+    let mut last = None;
+    for (section, t) in view::put_away(store.tasks()?, now()) {
+        if last.replace(section) != Some(section) {
+            out += &format!("\n{}\n", paint(BOLD, section.label()));
+        }
+        out += &format!("{:>4}  {}\n      {}\n", t.id, t.title, paint(GREY, &view::away_line(&t, &store.events(t.id)?)));
+    }
+    Ok(out)
+}
+
+pub fn away(store: &Store) -> Result<()> {
+    print(&away_text(store)?)
 }
 
 pub fn one(store: &Store, id: i64) -> Result<()> {
@@ -85,6 +104,9 @@ pub fn one(store: &Store, id: i64) -> Result<()> {
         out += &format!(", snoozed until {}", when::show(u));
     }
     out += "\n";
+    if view::section(&t, now).is_some() {
+        out += &format!("{}\n", view::away_line(&t, &events));
+    }
 
     let (needs, updates) = view::rows(&events);
     for (name, group) in [("Needs you", needs), ("Updates", updates)] {

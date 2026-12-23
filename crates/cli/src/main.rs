@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use notifier_core::config::Config;
 use notifier_core::model::{Category, Status};
 use notifier_core::store::Store;
-use notifier_core::{autostart, groups, now, open_url, sync, tickets, tools, view, when};
+use notifier_core::{autostart, groups, notes, now, open_url, sync, tickets, tools, view, when};
 use std::process::Command;
 
 /// Your tasks, mentions and reviews in one list.
@@ -64,6 +64,8 @@ enum Cmd {
     Tools,
     /// Let Claude group related tasks now
     Group,
+    /// Let Claude write how done tasks ended and what snoozed ones wait for
+    Notes,
     /// Check GitHub now
     Sync,
     /// Run in the background at login
@@ -189,6 +191,10 @@ fn main() -> Result<()> {
             println!("Linked {target} to task {id}");
         }
         Cmd::Tools => show::tools(&mut store, &Config::load()?)?,
+        Cmd::Notes => {
+            notes::update(&mut store, &Config::load()?, now())?;
+            show::away(&store)?;
+        }
         Cmd::Group => {
             groups::update(&mut store, &Config::load()?)?;
             show::groups(&store)?;

@@ -118,6 +118,13 @@ pub fn show(at: i64) -> String {
     }
 }
 
+/// Whole calendar days between two moments, in the local time zone.
+pub fn days_ago(at: i64, now: i64) -> i32 {
+    let day = |s| jiff::Timestamp::from_second(s).map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).date());
+    let (Ok(at), Ok(now)) = (day(at), day(now)) else { return i32::MAX };
+    at.until((Unit::Day, now)).map_or(i32::MAX, |s| s.get_days())
+}
+
 /// Read a time relative to the present, in the local time zone.
 pub fn parse_local(input: &str) -> Result<i64> {
     parse(input, &ZonedDateTime::now())
