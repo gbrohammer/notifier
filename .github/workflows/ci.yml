@@ -5,10 +5,10 @@ on:
   pull_request:
 permissions:
   contents: read
+# Only a newer push to the same pull request stops a run. Runs on main fill the cache.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # A run on main is left to finish, because it fills the cache.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 jobs:
   all:
     # The release tests and builds the commit of a version already.

@@ -97,7 +97,12 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
     let mut next_access = 0;
     let mut next_inbox = 0;
     // Not at once: at login the network may not be up yet.
-    let mut next_update = notifier_core::now() + 120;
+    std::thread::Builder::new().stack_size(1 << 20).spawn(|| {
+        while let Err(e) = updates() {
+            eprintln!("updates: {e:#}");
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    })?;
     let mut gh = Health::new(Tool::Gh);
     let mut others = [Health::new(Tool::Twg), Health::new(Tool::Claude)];
     loop {
@@ -209,30 +214,6 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
                 next_notes = now + 3600;
             }
         }
-        let asked = store.state("update_now")?.unwrap_or_default();
-        let look = store.state("auto_update")?.is_none_or(|s| s != "off") && update::supported() && now >= next_update;
-        if !asked.is_empty() || look {
-            next_update = now + UPDATE_EVERY;
-            let install = asked == "install";
-            store.set_activity(if install { "Installing the new version" } else { "Looking for a new version" }, now)?;
-            match update_app(&store, &config, install) {
-                Ok(true) => return restart(),
-                Ok(false) => {}
-                Err(e) => {
-                    eprintln!("update: {e:#}");
-                    // Being offline for an hour is not worth a word.
-                    if !asked.is_empty() {
-                        store.set_state("update_status", &format!("{e:#}"))?;
-                    }
-                    if install {
-                        Popup::info("Notifier could not be updated", &format!("{e:#}")).show();
-                    }
-                }
-            }
-            if !asked.is_empty() {
-                store.set_state("update_now", "")?;
-            }
-        }
         if now >= next_clean {
             store.clean(now).context("cleaning up")?;
             next_clean = now + 86400;
@@ -258,6 +239,43 @@ fn pause(store: &Store) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Looks for new versions and installs them when asked. On its own, because a click on Update
+/// should not wait until Jira has been read.
+fn updates() -> Result<()> {
+    let store = Store::open_default()?;
+    let config = Config::load()?;
+    let mut next_update = notifier_core::now() + 120;
+    loop {
+        let now = notifier_core::now();
+        let asked = store.state("update_now")?.unwrap_or_default();
+        let look = store.state("auto_update")?.is_none_or(|s| s != "off") && update::supported() && now >= next_update;
+        if !asked.is_empty() || look {
+            next_update = now + UPDATE_EVERY;
+            let install = asked == "install";
+            store.set_activity(if install { "Installing the new version" } else { "Looking for a new version" }, now)?;
+            match update_app(&store, &config, install) {
+                Ok(true) => return restart(),
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("update: {e:#}");
+                    // Being offline for an hour is not worth a word.
+                    if !asked.is_empty() {
+                        store.set_state("update_status", &format!("{e:#}"))?;
+                    }
+                    if install {
+                        Popup::info("Notifier could not be updated", &format!("{e:#}")).show();
+                    }
+                }
+            }
+            if !asked.is_empty() {
+                store.set_state("update_now", "")?;
+            }
+            store.set_activity("", now)?;
+        }
+        pause(&store)?;
+    }
 }
 
 /// Look for a newer release and offer it. It is installed only when the user asked for that.
