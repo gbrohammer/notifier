@@ -446,6 +446,7 @@ export component Main inherits Window {
     in property <string> update-status;
     callback set-auto-update(bool);
     callback check-update;
+    callback whats-new;
     in property <[ToolRow]> tools;
     /// Number of tools that need the user.
     in property <int> alerts;
@@ -553,6 +554,7 @@ export component Main inherits Window {
                         if root.section == 1: HorizontalLayout {
                             padding-top: 4px; spacing: 12px;
                             Text { horizontal-stretch: 1; text: "Version " + root.version + (root.update-status != "" ? "\n" + root.update-status : ""); font-size: 13px; color: Look.soft; wrap: word-wrap; vertical-alignment: center; }
+                            VerticalLayout { alignment: center; Btn { label: "What's new"; clicked => { root.whats-new(); } } }
                             if root.can-update: VerticalLayout { alignment: center; Btn { label: "Check for updates"; clicked => { root.check-update(); } } }
                         }
                         if root.section == 1: HorizontalLayout { padding-top: 12px; alignment: start; AboutSlint { width: 120px; height: 90px; } }

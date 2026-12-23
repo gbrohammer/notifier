@@ -36,15 +36,17 @@ pub struct Popup {
     answer: bool,
     /// Offer to install a new version.
     update: bool,
+    /// Offer to show what changed in this version.
+    news: bool,
 }
 
 impl Popup {
     pub fn info(title: &str, body: &str) -> Popup {
-        Popup { task: None, title: title.into(), body: body.into(), brief: true, setup: false, answer: false, update: false }
+        Popup { task: None, title: title.into(), body: body.into(), brief: true, setup: false, answer: false, update: false, news: false }
     }
 
     pub fn task(id: i64, title: &str, body: &str, url: &str) -> Popup {
-        Popup { task: Some((id, url.into())), title: title.into(), body: body.into(), brief: false, setup: false, answer: false, update: false }
+        Popup { task: Some((id, url.into())), title: title.into(), body: body.into(), brief: false, setup: false, answer: false, update: false, news: false }
     }
 
     pub fn setup(title: &str, body: &str) -> Popup {
@@ -53,6 +55,10 @@ impl Popup {
 
     pub fn update(version: &str) -> Popup {
         Popup { brief: false, update: true, ..Popup::info(&format!("Notifier {version} is available"), "The update takes a few seconds.") }
+    }
+
+    pub fn updated(version: &str) -> Popup {
+        Popup { news: true, ..Popup::info("Notifier is up to date", &format!("Now running version {version}.")) }
     }
 
     /// A question from Claude. A click opens the task in the window, where it can be answered.
@@ -105,12 +111,18 @@ impl Popup {
             }
             n.timeout(Timeout::Never).action("update", "Update");
         }
+        if self.news {
+            if DEFAULT_ACTION {
+                n.action("default", "What's new");
+            }
+            n.action("news", "What's new");
+        }
         let handle = match n.show() {
             Ok(h) => h,
             Err(e) => return eprintln!("could not show a popup: {e}"),
         };
-        if self.setup || self.update || self.task.is_some() {
-            let (setup, answer, update) = (self.setup, self.answer, self.update);
+        if self.setup || self.update || self.news || self.task.is_some() {
+            let (setup, answer, update, news) = (self.setup, self.answer, self.update, self.news);
             let (id, url) = self.task.unwrap_or_default();
             // Waits for a click; ends when the popup closes.
             let wait = move || {
@@ -119,6 +131,7 @@ impl Popup {
                         "default" | "setup" if setup => open_setup(),
                         // The background program sees this within seconds.
                         "default" | "update" if update => Store::open_default().and_then(|s| s.set_state("update_now", "install")),
+                        "default" | "news" if news => notifier_core::open_url(&notifier_core::update::notes_page()),
                         "default" | "answer" if answer => open_task(id),
                         _ => act(action, id, &url),
                     };

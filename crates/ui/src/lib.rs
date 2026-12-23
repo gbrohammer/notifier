@@ -279,6 +279,9 @@ pub fn run(args: &[String]) -> Result<()> {
     });
     let r = run.clone();
     ui.on_install_update(move || r(&|s| s.store.set_state("update_now", "install")));
+    ui.on_whats_new(|| {
+        std::thread::spawn(|| open_url(&update::notes_page()).unwrap_or_else(|e| eprintln!("{e:#}")));
+    });
     ui.set_autostart(autostart::enabled());
     let weak = ui.as_weak();
     ui.on_set_autostart(move |on| {

@@ -1,0 +1,21 @@
+# What changed
+
+Each version needs a section here. The pipeline shows it on the GitHub release, and the app links to it after an update.
+
+## 0.1.3
+
+- After an update, a "What's new" button shows what changed. It is also under Settings > General.
+
+## 0.1.2
+
+- Choose what happens to the GitHub notification when you mark a task as done: remove it, mark it as read or leave it (Settings > General).
+- The Update button works at once, also while Notifier is reading Jira.
+- Looking for updates no longer runs into GitHub's request limit when you are not signed in to `gh`.
+
+## 0.1.1
+
+- The number on the tray icon is no longer cut off on high-resolution screens under Linux.
+
+## 0.1.0
+
+- First version: mentions, reviews, failed builds and tickets from GitHub, Jira and Confluence in one list.

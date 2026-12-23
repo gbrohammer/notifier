@@ -1,7 +1,6 @@
 //! Background service: polls GitHub, shows popups, and reminds.
 
 #[cfg(any(windows, test))]
-#[cfg(any(windows, test))]
 mod badge;
 mod popup;
 #[cfg(target_os = "linux")]
@@ -56,7 +55,7 @@ pub fn run() -> Result<()> {
     popup::register();
     update::clean();
     if store.state("version")?.is_some_and(|v| v != update::VERSION) {
-        Popup::info("Notifier is up to date", &format!("Now running version {}.", update::VERSION)).show();
+        Popup::updated(update::VERSION).show();
     }
     store.set_state("version", update::VERSION)?;
     for key in ["update_status", "update_ready", "update_installed", "update_now"] {

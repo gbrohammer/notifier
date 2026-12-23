@@ -15,7 +15,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Check that the tag matches the version
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          packaging/notes.sh "${GITHUB_REF_NAME#v}"
   all:
     uses: ./.github/workflows/build.yml
   publish:
@@ -26,6 +28,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: files
@@ -35,7 +40,10 @@ jobs:
           subject-path: files/*
       # For updates without a signed-in gh.
       - run: cd files && sha256sum * > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "Notifier ${GITHUB_REF_NAME#v}" --generate-notes
+      # GitHub adds the link to all changes below our own notes.
+      - run: |
+          packaging/notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+          gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "Notifier ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

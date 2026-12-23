@@ -52,6 +52,11 @@ fn target() -> Option<(PathBuf, &'static str)> {
     std::env::var_os("APPIMAGE").map(|p| (p.into(), "Notifier-linux-x86_64.AppImage"))
 }
 
+/// What changed in this version.
+pub fn notes_page() -> String {
+    format!("https://github.com/{REPO}/releases/tag/v{VERSION}")
+}
+
 /// Can this copy replace itself?
 pub fn supported() -> bool {
     target().is_some()
