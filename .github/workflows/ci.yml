@@ -7,7 +7,10 @@ permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A run on main is left to finish, because it fills the cache.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   all:
+    # The release tests and builds the commit of a version already.
+    if: ${{ !startsWith(github.event.head_commit.message, 'Version ') }}
     uses: ./.github/workflows/build.yml

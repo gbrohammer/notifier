@@ -9,6 +9,8 @@ use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "gbrohammer/notifier";
+/// Release file with the checksums of the others.
+const SUMS: &str = "SHA256SUMS";
 /// Only files built by this workflow are installed.
 const WORKFLOW: &str = "gbrohammer/notifier/.github/workflows/release.yml";
 /// Files of an update, next to the program so that they can be moved into place.
@@ -28,11 +30,6 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct Asset {
     name: String,
-    #[serde(default)]
-    browser_download_url: String,
-    /// `sha256:` and the checksum.
-    #[serde(default)]
-    digest: Option<String>,
 }
 
 impl Release {
@@ -75,16 +72,12 @@ fn wanted(r: &Release, current: &str, file: &str) -> bool {
 pub fn find(gh: &str) -> Result<Option<Release>> {
     let (_, file) = target().context("this copy was built from source; update it the same way")?;
     // "latest" leaves out drafts and pre-releases.
-    let path = format!("repos/{REPO}/releases/latest");
-    let limit = Duration::from_secs(60);
     let mut c = command(gh);
-    c.args(["api", "--hostname", "github.com", &path]).env("GH_PROMPT_DISABLED", "1");
-    let out = match run(c, None, limit) {
-        Ok(out) if out.status.success() => out,
-        _ => run(curl(&format!("https://api.github.com/{path}"), 60), None, limit)?,
+    c.args(["api", "--hostname", "github.com", &format!("repos/{REPO}/releases/latest")]).env("GH_PROMPT_DISABLED", "1");
+    let release = match run(c, None, Duration::from_secs(60)) {
+        Ok(out) if out.status.success() => serde_json::from_slice(&out.stdout).context("unexpected answer from GitHub")?,
+        _ => latest_page(file)?,
     };
-    ensure!(out.status.success(), "could not ask GitHub for new versions: {}", String::from_utf8_lossy(&out.stderr).trim());
-    let release: Release = serde_json::from_slice(&out.stdout).context("unexpected answer from GitHub")?;
     Ok(wanted(&release, VERSION, file).then_some(release))
 }
 
@@ -116,14 +109,37 @@ fn can_verify(gh: &str) -> bool {
 /// Part of Windows and macOS, and of nearly every Linux.
 fn curl(url: &str, seconds: u32) -> std::process::Command {
     let mut c = command("curl");
-    c.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", &seconds.to_string(), url]);
+    c.args(["-fsS", "--proto", "=https", "--proto-redir", "=https", "--max-time", &seconds.to_string(), url]);
     c
 }
 
 fn checksum(data: &[u8]) -> String {
     use sha2::Digest;
     let hex: String = sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
-    format!("sha256:{hex}")
+    hex
+}
+
+/// Is this the checksum of the file in a list made by `sha256sum`?
+fn listed(sums: &str, file: &str, sum: &str) -> bool {
+    sums.lines().any(|l| l.split_once(' ').is_some_and(|(s, f)| s == sum && f.trim_start_matches([' ', '*']) == file))
+}
+
+/// The newest release according to the web page, which sends its visitors to
+/// `…/releases/tag/v1.2.3`. GitHub's API would allow only a few questions an hour to a whole
+/// office that is not signed in.
+fn latest_page(file: &str) -> Result<Release> {
+    let mut c = curl(&format!("https://github.com/{REPO}/releases/latest"), 60);
+    c.arg("--head");
+    let out = run(c, None, Duration::from_secs(60))?;
+    ensure!(out.status.success(), "could not ask GitHub for new versions: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let tag_name = tag(&String::from_utf8_lossy(&out.stdout)).context("GitHub did not name a release")?;
+    Ok(Release { tag_name, draft: false, prerelease: false, assets: vec![Asset { name: file.into() }] })
+}
+
+fn tag(headers: &str) -> Option<String> {
+    let line = headers.lines().find(|l| l.to_ascii_lowercase().starts_with("location:"))?;
+    let tag = line.trim().strip_prefix(line.split_once(' ')?.0)?.trim().strip_prefix(&format!("https://github.com/{REPO}/releases/tag/"))?;
+    number(tag).map(|_| tag.to_string())
 }
 
 fn fetch(gh: &str, release: &Release, folder: &Path, file: &str) -> Result<PathBuf> {
@@ -144,14 +160,16 @@ fn fetch(gh: &str, release: &Release, folder: &Path, file: &str) -> Result<PathB
         c.args(["--source-ref", &format!("refs/tags/{}", release.tag_name)]);
         ok(c).context("the update could not be verified and was not installed")?;
     } else {
-        let asset = release.assets.iter().find(|a| a.name == file).context("the release has no file for this system")?;
-        let home = format!("https://github.com/{REPO}/releases/download/");
-        ensure!(asset.browser_download_url.starts_with(&home), "the update is not on the page of Notifier");
-        let mut c = curl(&asset.browser_download_url, 600);
-        c.arg("-o").arg(&path);
+        let home = format!("https://github.com/{REPO}/releases/download/{}", release.tag_name);
+        let mut c = curl(&format!("{home}/{file}"), 600);
+        c.arg("-L").arg("-o").arg(&path);
         ok(c).context("downloading the update")?;
+        let mut c = curl(&format!("{home}/{SUMS}"), 60);
+        c.arg("-L");
+        let sums = run(c, None, Duration::from_secs(60))?;
+        ensure!(sums.status.success(), "the release has no list of checksums");
         let sum = checksum(&std::fs::read(&path)?);
-        ensure!(asset.digest.as_deref() == Some(&sum), "the update was damaged on the way and was not installed");
+        ensure!(listed(&String::from_utf8_lossy(&sums.stdout), file, &sum), "the update was damaged on the way and was not installed");
     }
 
     let (new, program) = if cfg!(target_os = "macos") {
@@ -202,8 +220,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finds_a_release_without_the_api() {
+        let page = |to: &str| format!("HTTP/2 302 \r\nserver: github.com\r\nlocation: {to}\r\n\r\n");
+        assert_eq!(tag(&page("https://github.com/gbrohammer/notifier/releases/tag/v0.2.0")).as_deref(), Some("v0.2.0"));
+        assert_eq!(tag(&page("https://github.com/gbrohammer/notifier/releases/tag/v1/../../x")), None);
+        assert_eq!(tag(&page("https://example.com/v0.2.0")), None);
+        assert_eq!(tag("HTTP/2 200\r\n"), None);
+        assert!(listed("aa  other\nbb  N.exe\n", "N.exe", "bb"));
+        assert!(!listed("aa  other\nbb  N.exe\n", "N.exe", "aa"));
+    }
+
+    #[test]
     fn checksums_look_like_those_of_github() {
-        assert_eq!(checksum(b"abc"), "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(checksum(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]
