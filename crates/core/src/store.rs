@@ -199,6 +199,13 @@ impl Store {
         }
 
         let mut fresh = vec![];
+        let news = |kind, text: &str, url: &str| Fresh {
+            task_id,
+            task_title: String::new(),
+            kind,
+            text: text.into(),
+            url: url.into(),
+        };
         for e in events {
             let old: Option<bool> = tx
                 .query_row("SELECT resolved FROM events WHERE key = ?1", [&e.key], |r| r.get(0))
@@ -228,8 +235,12 @@ impl Store {
                 _ => false,
             };
             if is_new {
-                fresh.push(Fresh { task_id, task_title: String::new(), kind: e.kind, text: e.text.clone(), url: e.url.clone() });
+                fresh.push(news(e.kind, &e.text, &e.url));
             }
+        }
+
+        if existing.is_none() && fresh.is_empty() {
+            fresh.push(news(Kind::Created, "New task", &item.url));
         }
 
         // States that no longer hold are over.
@@ -262,6 +273,7 @@ impl Store {
             let auto: bool = tx.query_row("SELECT auto FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))?;
             if auto {
                 set_status(&tx, task_id, Status::Done, now)?;
+                fresh.push(news(Kind::Closed, "Finished", &item.url));
             }
         }
         let title: String =
@@ -271,6 +283,73 @@ impl Store {
             f.task_title = title.clone();
         }
         Ok(fresh)
+    }
+
+    /// Is there an open sign-in or install task for this tool?
+    pub fn tool_has_problem(&self, tool: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE key = ?1 AND resolved = 0)",
+            [format!("tool:{tool}")],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Open or close the task for a tool that needs the user. `problem` is a title and an
+    /// explanation. Returns something only when the problem is new.
+    pub fn set_tool_problem(
+        &mut self,
+        tool: &str,
+        problem: Option<(String, String)>,
+        now: i64,
+    ) -> Result<Option<Fresh>> {
+        let key = format!("tool:{tool}");
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old: Option<(i64, bool)> = tx
+            .query_row("SELECT task_id, resolved FROM events WHERE key = ?1", [&key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let fresh = match (problem, old) {
+            (None, Some((id, false))) => {
+                tx.execute("UPDATE events SET resolved = 1, read = 1 WHERE key = ?1", [&key])?;
+                set_status(&tx, id, Status::Done, now)?;
+                None
+            }
+            (None, _) => None,
+            (Some((title, text)), Some((id, resolved))) => {
+                tx.execute("UPDATE tasks SET title = ?2 WHERE id = ?1", params![id, title])?;
+                tx.execute("UPDATE events SET text = ?2 WHERE key = ?1", [&key, &text])?;
+                if resolved {
+                    tx.execute(
+                        "UPDATE events SET resolved = 0, read = 0, at = ?2, seen_at = ?2 WHERE key = ?1",
+                        params![key, now],
+                    )?;
+                    set_status(&tx, id, Status::Todo, now)?;
+                }
+                resolved.then_some((id, title, text))
+            }
+            (Some((title, text)), None) => {
+                tx.execute(
+                    "INSERT INTO tasks (title, auto, created_at, updated_at) VALUES (?1, 1, ?2, ?2)",
+                    params![title, now],
+                )?;
+                let id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO events (key, task_id, item, kind, text, url, at, seen_at)
+                     VALUES (?1, ?2, ?1, ?3, ?4, '', ?5, ?5)",
+                    params![key, id, Kind::SignIn.as_str(), text, now],
+                )?;
+                Some((id, title, text))
+            }
+        };
+        tx.commit()?;
+        Ok(fresh.map(|(task_id, task_title, text)| Fresh {
+            task_id,
+            task_title,
+            kind: Kind::SignIn,
+            text,
+            url: String::new(),
+        }))
     }
 
     // --- tasks
@@ -295,9 +374,9 @@ impl Store {
     /// All tasks, those that need the user first.
     pub fn tasks(&self) -> Result<Vec<Task>> {
         let mut q = self.db.prepare(
-            "SELECT t.*, (SELECT max(CASE kind WHEN 'mention' THEN 3 WHEN 'build_failed' THEN 2 ELSE 1 END)
+            "SELECT t.*, (SELECT max(CASE kind WHEN 'sign_in' THEN 4 WHEN 'mention' THEN 3 WHEN 'build_failed' THEN 2 ELSE 1 END)
                           FROM events e WHERE e.task_id = t.id AND resolved = 0
-                          AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested')) AS rank
+                          AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested', 'sign_in')) AS rank
              FROM tasks t ORDER BY coalesce(rank, 0) DESC, due_at IS NULL, due_at, updated_at DESC, id",
         )?;
         Ok(q.query_map([], read_task)?.collect::<Result<_, _>>()?)
@@ -385,7 +464,7 @@ impl Store {
             &format!(
                 "snoozed_until IS NULL AND coalesce(reminded_at, 0) <= {limit} AND ?1 AND id IN (
                    SELECT task_id FROM events WHERE read = 0 AND resolved = 0 AND seen_at <= {limit}
-                   AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested'))"
+                   AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested', 'sign_in'))"
             ),
             "reminded_at = ?1",
             now,
@@ -482,7 +561,8 @@ mod tests {
         assert_eq!(s.apply(&item(1), false, &e, &["ABC-1".into()], false, NOW).unwrap().len(), 0);
         assert_eq!(s.tasks().unwrap()[0].title, "Review “Fix it”");
         assert_eq!(s.links(1).unwrap().len(), 2);
-        s.apply(&item(1), false, &[], &[], false, NOW).unwrap();
+        let closed = s.apply(&item(1), false, &[], &[], false, NOW).unwrap();
+        assert_eq!(closed.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::Closed]);
         assert_eq!(status(&s), Status::Done);
         // Asked again: the same task comes back.
         assert_eq!(s.apply(&item(1), false, &e, &[], false, NOW).unwrap().len(), 1);
@@ -540,6 +620,14 @@ mod tests {
     }
 
     #[test]
+    fn a_new_own_pr_is_news_once() {
+        let mut s = Store::in_memory().unwrap();
+        let fresh = s.apply(&item(1), true, &[], &[], false, NOW).unwrap();
+        assert_eq!(fresh.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::Created]);
+        assert!(s.apply(&item(1), true, &[], &[], false, NOW).unwrap().is_empty());
+    }
+
+    #[test]
     fn irrelevant_items_make_no_task() {
         let mut s = Store::in_memory().unwrap();
         s.apply(&item(1), false, &[], &[], false, NOW).unwrap();
@@ -566,6 +654,28 @@ mod tests {
         assert_eq!(s.take_reminders(4, NOW + 8 * 3600).unwrap().len(), 1);
         s.mark_read(2).unwrap();
         assert!(s.take_reminders(4, NOW + 20 * 3600).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sign_in_task_comes_and_goes() {
+        let mut s = Store::in_memory().unwrap();
+        let bad = || Some(("Sign in to GitHub".to_string(), "Signed out".to_string()));
+        assert!(s.set_tool_problem("gh", None, NOW).unwrap().is_none());
+        assert!(s.tasks().unwrap().is_empty());
+        assert!(s.set_tool_problem("gh", bad(), NOW).unwrap().is_some());
+        assert!(s.set_tool_problem("gh", bad(), NOW).unwrap().is_none());
+        assert!(s.tool_has_problem("gh").unwrap());
+        assert_eq!(s.take_reminders(4, NOW + 5 * 3600).unwrap().len(), 1);
+        // Ticked off by hand: stays off until it is fixed and breaks again.
+        s.set_status(1, Status::Done, NOW).unwrap();
+        assert!(s.set_tool_problem("gh", bad(), NOW).unwrap().is_none());
+        assert_eq!(status(&s), Status::Done);
+        s.set_tool_problem("gh", None, NOW).unwrap();
+        assert!(!s.tool_has_problem("gh").unwrap());
+        assert!(s.set_tool_problem("gh", bad(), NOW).unwrap().is_some());
+        assert_eq!((status(&s), s.tasks().unwrap().len()), (Status::Todo, 1));
+        s.set_tool_problem("gh", None, NOW).unwrap();
+        assert_eq!(status(&s), Status::Done);
     }
 
     #[test]

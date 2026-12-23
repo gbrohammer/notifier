@@ -15,8 +15,14 @@ pub struct Config {
     /// List a review request only if at most this many people were asked, you included.
     /// Larger groups usually mean the whole team was added. 0 lists every request.
     pub review_max_people: usize,
-    /// Event kinds that show a popup.
+    /// Event kinds that show a popup which stays until dealt with.
     pub popups: Vec<String>,
+    /// Show a short message for every other new or changed task.
+    pub toasts: bool,
+    /// Let Claude read unexpected errors of the command-line tools and suggest a fix.
+    pub ai_errors: bool,
+    /// Claude model for background work.
+    pub ai_model: String,
     /// Bots that use normal user accounts.
     pub extra_bots: Vec<String>,
     /// Jira project keys, such as ["ABC"]. Empty accepts any plausible key.
@@ -32,9 +38,12 @@ impl Default for Config {
             reminder_hours: 4,
             team_reviews: false,
             review_max_people: 2,
-            popups: ["mention", "review_requested", "assigned", "build_failed"]
+            popups: ["mention", "review_requested", "assigned", "build_failed", "sign_in"]
                 .map(String::from)
                 .to_vec(),
+            toasts: true,
+            ai_errors: true,
+            ai_model: "haiku".into(),
             extra_bots: vec![],
             ticket_projects: vec![],
             gh: "gh".into(),

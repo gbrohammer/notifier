@@ -24,7 +24,7 @@ failed builds and ticket changes become tasks that stay until you handle them.
 | Source | Through |
 |---|---|
 | GitHub | `gh` |
-| Jira and Confluence | `twg` (JSON output of `twg notifications` still to be confirmed) |
+| Jira and Confluence | `twg notifications --output json` |
 | AI | `claude -p`, no tools, no connected services, fixed JSON schema |
 
 ## Steps
@@ -45,6 +45,7 @@ failed builds and ticket changes become tasks that stay until you handle them.
 - Mentions stay until ticked off, or until you reply in the same thread.
 - A build failure clears when the check passes.
 - A new mention or review request reopens a finished task.
+- A tool that is signed out becomes a task, which closes after signing in.
 
 ## Ticket status changes (step 2)
 

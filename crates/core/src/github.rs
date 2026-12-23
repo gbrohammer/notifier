@@ -1,9 +1,12 @@
 use crate::config::Config;
-use anyhow::{Context, Result, bail};
+use crate::tools;
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 const DETAILS_PER_CALL: usize = 20;
+const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 const DETAIL_QUERY: &str = "
 query($ids: [ID!]!) { nodes(ids: $ids) {
@@ -89,19 +92,9 @@ pub struct GitHub<'a> {
 
 impl GitHub<'_> {
     fn call(&self, args: &[&str], input: Option<&Value>) -> Result<Value> {
-        let mut child = Command::new(&self.config.gh)
-            .arg("api")
-            .args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("could not run \"{}\"; is the GitHub CLI installed?", self.config.gh))?;
-        if let (Some(v), Some(mut pipe)) = (input, child.stdin.take()) {
-            serde_json::to_writer(&mut pipe, v)?;
-        }
-        let out = child.wait_with_output()?;
+        let mut cmd = Command::new(&self.config.gh);
+        cmd.arg("api").args(args).env("GH_PROMPT_DISABLED", "1");
+        let out = tools::run(cmd, input.map(serde_json::to_vec).transpose()?, TIME_LIMIT)?;
         // GraphQL can fail for one organisation and still answer for the rest. gh then exits
         // with an error, but the usable data is on stdout.
         if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)

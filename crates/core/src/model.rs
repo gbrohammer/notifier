@@ -9,10 +9,15 @@ pub enum Kind {
     Approved,
     Comment,
     BotComment,
+    SignIn,
+    /// A task appeared without an event of its own. Not stored.
+    Created,
+    /// A task closed by itself. Not stored.
+    Closed,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 11] = [
         Kind::Mention,
         Kind::ReviewRequested,
         Kind::Assigned,
@@ -21,6 +26,9 @@ impl Kind {
         Kind::Approved,
         Kind::Comment,
         Kind::BotComment,
+        Kind::SignIn,
+        Kind::Created,
+        Kind::Closed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -33,6 +41,9 @@ impl Kind {
             Kind::Approved => "approved",
             Kind::Comment => "comment",
             Kind::BotComment => "bot_comment",
+            Kind::SignIn => "sign_in",
+            Kind::Created => "created",
+            Kind::Closed => "closed",
         }
     }
 
@@ -50,6 +61,9 @@ impl Kind {
             Kind::Approved => "Approved",
             Kind::Comment => "Comment",
             Kind::BotComment => "Bot",
+            Kind::SignIn => "Sign in",
+            Kind::Created => "New",
+            Kind::Closed => "Done",
         }
     }
 
@@ -62,12 +76,13 @@ impl Kind {
                 | Kind::Assigned
                 | Kind::BuildFailed
                 | Kind::ChangesRequested
+                | Kind::SignIn
         )
     }
 
     /// True for conditions that hold or stop holding, as opposed to one-off events.
     pub fn is_state(self) -> bool {
-        matches!(self, Kind::ReviewRequested | Kind::Assigned | Kind::BuildFailed)
+        matches!(self, Kind::ReviewRequested | Kind::Assigned | Kind::BuildFailed | Kind::SignIn)
     }
 }
 

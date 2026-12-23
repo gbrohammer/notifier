@@ -9,15 +9,22 @@ pub struct Popup {
     task: Option<(i64, String)>,
     title: String,
     body: String,
+    brief: bool,
 }
 
 impl Popup {
     pub fn info(title: &str, body: &str) -> Popup {
-        Popup { task: None, title: title.into(), body: body.into() }
+        Popup { task: None, title: title.into(), body: body.into(), brief: true }
     }
 
     pub fn task(id: i64, title: &str, body: &str, url: &str) -> Popup {
-        Popup { task: Some((id, url.into())), title: title.into(), body: body.into() }
+        Popup { task: Some((id, url.into())), title: title.into(), body: body.into(), brief: false }
+    }
+
+    /// Disappears by itself after a few seconds.
+    pub fn brief(mut self) -> Popup {
+        self.brief = true;
+        self
     }
 
     pub fn show(self) {
@@ -25,12 +32,16 @@ impl Popup {
         n.appname("Notifier").summary(&self.title).body(&escape(&self.body));
         n.icon("preferences-desktop-notification");
         if let Some((_, url)) = &self.task {
-            // Stays on screen until dealt with, so that it cannot be missed.
-            n.timeout(Timeout::Never);
+            if !self.brief {
+                // Stays on screen until dealt with, so that it cannot be missed.
+                n.timeout(Timeout::Never);
+            }
             if !url.is_empty() {
                 n.action("default", "Open").action("open", "Open");
             }
-            n.action("snooze", &format!("Snooze {SNOOZE_HOURS} h")).action("done", "Done");
+            if !self.brief {
+                n.action("snooze", &format!("Snooze {SNOOZE_HOURS} h")).action("done", "Done");
+            }
         }
         let handle = match n.show() {
             Ok(h) => h,

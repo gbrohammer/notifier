@@ -45,7 +45,7 @@ fn line(task: &Task, events: &[StoredEvent]) -> Option<String> {
     }
     let open = |e: &&StoredEvent| !e.resolved;
     let urgent = |k: Kind| events.iter().filter(open).find(|e| e.kind == k);
-    [Kind::Mention, Kind::BuildFailed, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
+    [Kind::SignIn, Kind::Mention, Kind::BuildFailed, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
         .into_iter()
         .find_map(urgent)
         .or_else(|| events.iter().find(open))

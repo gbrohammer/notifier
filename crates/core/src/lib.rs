@@ -1,5 +1,6 @@
 //! Shared logic for the notifier daemon, command-line tool and window.
 
+pub mod ai;
 pub mod config;
 pub mod derive;
 pub mod github;
@@ -7,6 +8,7 @@ pub mod model;
 pub mod store;
 pub mod sync;
 pub mod tickets;
+pub mod tools;
 pub mod when;
 
 /// Current time in Unix seconds.

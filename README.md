@@ -28,6 +28,15 @@ notifier link 3 ABC-123
 notifier service status     # also: install, uninstall
 ```
 
+## Signing in
+
+If `gh`, `twg` or `claude` is signed out, a task tells you what to run. It closes by
+itself after you sign in. Being offline does not count, and tools you have not
+installed are ignored, except `gh`.
+
+If a tool keeps failing for another reason, its error text is sent to Claude, which
+writes the task. Claude only suggests; nothing is run for you.
+
 ## Settings
 
 Optional, in `~/.config/notifier/config.toml`. Restart the service after a change
@@ -38,7 +47,10 @@ poll_seconds = 60
 reminder_hours = 4        # 0 turns reminders off
 team_reviews = false      # also count review requests to your teams
 review_max_people = 2     # skip reviews where more people were asked; 0 lists all
-popups = ["mention", "review_requested", "assigned", "build_failed"]
+popups = ["mention", "review_requested", "assigned", "build_failed", "sign_in"]
+toasts = true             # short messages for all other new or changed tasks
+ai_errors = true          # let Claude read unexpected tool errors and suggest a fix
+ai_model = "haiku"
 extra_bots = []           # bots that use normal accounts
 ticket_projects = []      # e.g. ["ABC"]; empty accepts any plausible key
 gh = "gh"
