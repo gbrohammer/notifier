@@ -33,6 +33,9 @@ pub fn events(item: &Item, me: &str, config: &Config, now: i64) -> Vec<Event> {
                 let url = if url.is_empty() { &item.url } else { url };
                 add(format!("build:{}:{check}", item.node_id), Kind::BuildFailed, format!("{check} failed"), url, now, false);
             }
+            for (reason, text) in blockers(item) {
+                add(format!("blocked:{}:{reason}", item.node_id), Kind::Blocked, text, &item.url, now, false);
+            }
         }
     }
 
@@ -81,6 +84,66 @@ pub fn events(item: &Item, me: &str, config: &Config, now: i64) -> Vec<Event> {
         }
     }
     out
+}
+
+/// What keeps an open pull request from being merged, other than failing checks, requested
+/// changes and a review that has yet to come, which are reported by themselves.
+pub fn blockers(item: &Item) -> Vec<(&'static str, String)> {
+    let base = &item.base;
+    let mut out = vec![];
+    match item.merge_state.as_str() {
+        "DIRTY" => out.push(("conflict", format!("Has merge conflicts with {base}"))),
+        "BEHIND" => out.push(("behind", format!("Must be updated with the latest {base} before it can merge"))),
+        "BLOCKED" if !item.draft => {
+            let has = |rule: &str| item.rules.iter().any(|r| r == rule);
+            if has("update") {
+                out.push(("locked", format!("Merge is blocked: a rule stops all changes to {base}")));
+            }
+            let explained = !item.failing.is_empty() || item.checks_running || matches!(item.decision.as_str(), "REVIEW_REQUIRED" | "CHANGES_REQUESTED");
+            if out.is_empty() && !explained {
+                out.push(match item.unresolved {
+                    0 => ("other", format!("Merge is blocked by the rules of {base}")),
+                    _ => ("comments", "Merge is blocked until the review comments are resolved".into()),
+                });
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Where the user's own pull request stands, in one line.
+pub fn standing(item: &Item) -> Option<String> {
+    if !item.open || !item.is_pr {
+        return None;
+    }
+    let comments = match item.unresolved {
+        0 => String::new(),
+        1 => ", 1 review comment is open".into(),
+        n => format!(", {n} review comments are open"),
+    };
+    let first = if item.draft {
+        "Draft".to_string()
+    } else if let Some((_, text)) = blockers(item).into_iter().next() {
+        text
+    } else if !item.failing.is_empty() {
+        "Checks failed".into()
+    } else if item.checks_running {
+        "Checks are running".into()
+    } else if item.decision == "CHANGES_REQUESTED" {
+        "Changes were requested".into()
+    } else if item.decision == "REVIEW_REQUIRED" || (item.decision.is_empty() && !item.reviewers.is_empty()) {
+        match item.reviewers.as_slice() {
+            [] => "Waits for a review".into(),
+            [one] => format!("Waits for a review by {one}"),
+            many => format!("Waits for a review by {} people", many.len()),
+        }
+    } else if matches!(item.merge_state.as_str(), "CLEAN" | "HAS_HOOKS" | "UNSTABLE") {
+        "Can be merged".into()
+    } else {
+        return None;
+    };
+    Some(first + &comments)
 }
 
 fn name(login: &str) -> &str {
@@ -133,6 +196,34 @@ pub fn excerpt(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_why_a_merge_is_blocked() {
+        let pr = |state: &str, decision: &str, rules: &[&str]| Item {
+            is_pr: true, open: true, base: "main".into(), merge_state: state.into(), decision: decision.into(),
+            author: "me".into(), node_id: "N".into(), rules: rules.iter().map(|r| r.to_string()).collect(), ..Item::default()
+        };
+        let why = |i: &Item| blockers(i).into_iter().map(|b| b.0).collect::<Vec<_>>();
+        assert_eq!(why(&pr("BLOCKED", "APPROVED", &["deletion", "update"])), ["locked"]);
+        assert_eq!(why(&pr("BLOCKED", "REVIEW_REQUIRED", &["update"])), ["locked"]);
+        assert_eq!(why(&pr("BLOCKED", "APPROVED", &[])), ["other"]);
+        assert_eq!(why(&Item { unresolved: 2, ..pr("BLOCKED", "APPROVED", &[]) }), ["comments"]);
+        assert_eq!(why(&pr("DIRTY", "", &[])), ["conflict"]);
+        assert_eq!(why(&pr("BEHIND", "APPROVED", &[])), ["behind"]);
+        // Waiting for others, running checks and drafts are normal.
+        assert!(why(&pr("BLOCKED", "REVIEW_REQUIRED", &[])).is_empty());
+        assert!(why(&Item { checks_running: true, ..pr("BLOCKED", "APPROVED", &[]) }).is_empty());
+        assert!(why(&Item { draft: true, ..pr("BLOCKED", "", &["update"]) }).is_empty());
+        assert!(why(&pr("CLEAN", "APPROVED", &[])).is_empty());
+
+        let e = events(&pr("DIRTY", "", &[]), "me", &Config::default(), 5);
+        assert_eq!((e[0].kind, e[0].text.as_str()), (Kind::Blocked, "Has merge conflicts with main"));
+        assert!(events(&pr("DIRTY", "", &[]), "ann", &Config::default(), 5).is_empty());
+        assert_eq!(standing(&Item { unresolved: 3, ..pr("CLEAN", "", &[]) }).unwrap(), "Can be merged, 3 review comments are open");
+        assert_eq!(standing(&pr("BLOCKED", "REVIEW_REQUIRED", &[])).unwrap(), "Waits for a review");
+        assert_eq!(standing(&pr("UNKNOWN", "APPROVED", &[])), None);
+    }
+
     use crate::github::Review;
 
     const NOW: i64 = 2_000_000_000;

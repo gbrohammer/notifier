@@ -15,7 +15,8 @@ jobs:
           # The oldest system available, so that the program also runs on older ones.
           - { os: ubuntu-22.04, file: Notifier-linux-x86_64.AppImage }
           - { os: windows-2025, file: Notifier-windows-x86_64.exe }
-          - { os: macos-26, file: Notifier-macos-universal.zip }
+          # An Intel machine builds for both kinds of Mac, and there are more of those free.
+          - { os: macos-15-intel, file: Notifier-macos-universal.zip }
     runs-on: ${{ matrix.os }}
     defaults:
       run:

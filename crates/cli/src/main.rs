@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use notifier_core::config::Config;
 use notifier_core::model::{Category, Status};
+use notifier_core::tools::{Access, Tool};
 use notifier_core::store::Store;
 use notifier_core::{autostart, groups, intake, notes, now, open_url, sync, tickets, tools, view, when};
 use std::process::Command;
@@ -74,8 +75,10 @@ enum Cmd {
     Group,
     /// Let Claude write how done tasks ended and what snoozed ones wait for
     Notes,
-    /// Check GitHub now
+    /// Check GitHub, Jira and Confluence now
     Sync,
+    /// Show how your Jira boards work
+    Boards,
     /// Run in the background at login
     Service {
         #[command(subcommand)]
@@ -94,6 +97,9 @@ enum Cmd {
         /// Open the general settings
         #[arg(long)]
         general: bool,
+        /// Open the settings of your Jira boards
+        #[arg(long)]
+        boards: bool,
     },
 }
 
@@ -136,11 +142,12 @@ fn main() -> Result<()> {
     match command {
         Cmd::Service { action } => return service(action),
         Cmd::Daemon => return notifier_daemon::run(),
-        Cmd::Window { task, setup, general } => {
+        Cmd::Window { task, setup, general, boards } => {
             let mut args = vec![];
             args.extend(task.map(|id| vec!["--task".to_string(), id.to_string()]).unwrap_or_default());
             args.extend(setup.then(|| "--setup".to_string()));
             args.extend(general.then(|| "--general".to_string()));
+            args.extend(boards.then(|| "--boards".to_string()));
             return notifier_ui::run(&args);
         }
         _ => {}
@@ -212,9 +219,16 @@ fn main() -> Result<()> {
             groups::update(&mut store, &Config::load()?)?;
             show::groups(&store)?;
         }
+        Cmd::Boards => show::boards(&store)?,
         Cmd::Sync => {
-            let outcome = sync::github(&mut store, &Config::load()?)?;
-            println!("{} new", outcome.fresh.len());
+            let config = Config::load()?;
+            let ready = |tool: Tool| -> Result<bool> { Ok(store.tools()?.iter().any(|t| t.tool == tool && t.access == Access::Ok && t.enabled != Some(false))) };
+            let (jira, claude) = (ready(Tool::Twg)?, ready(Tool::Claude)?);
+            let mut new = sync::github(&mut store, &config)?.fresh.len();
+            if jira {
+                new += sync::atlassian(&mut store, &config, claude)?.fresh.len();
+            }
+            println!("{new} new");
             show::list(&store, &Config::load()?, false)?;
         }
         Cmd::Service { .. } | Cmd::Daemon | Cmd::Window { .. } => unreachable!("handled above"),

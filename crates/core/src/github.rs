@@ -14,7 +14,8 @@ query($ids: [ID!]!) { nodes(ids: $ids) {
     author { login __typename } repository { nameWithOwner }
     assignees(first: 20) { nodes { login } }
     comments(last: 30) { nodes { ...C } } }
-  ... on PullRequest { number title url state body createdAt updatedAt headRefName mergeStateStatus reviewDecision isDraft mergedBy { login }
+  ... on PullRequest { number title url state body createdAt updatedAt headRefName baseRefName mergeStateStatus reviewDecision isDraft mergedBy { login }
+    reviewThreads(first: 100) { nodes { isResolved } }
     author { login __typename } repository { nameWithOwner }
     assignees(first: 20) { nodes { login } }
     comments(last: 30) { nodes { ...C } }
@@ -66,10 +67,26 @@ pub struct Item {
     pub title: String,
     pub url: String,
     pub open: bool,
+    /// Kind of link to use, for items that are not from GitHub.
+    pub link: Option<&'static str>,
+    /// The task stays open although nothing is asked, because the work itself is the user's.
+    pub keep: bool,
     pub merged: bool,
     pub merged_by: Option<String>,
-    /// Approved, checks passed and no conflicts.
+    /// Nothing is in the way of a merge.
     pub ready: bool,
+    pub draft: bool,
+    /// The branch it goes into.
+    pub base: String,
+    /// GitHub's word: CLEAN, UNSTABLE, BEHIND, BLOCKED, DIRTY, DRAFT, HAS_HOOKS or UNKNOWN.
+    pub merge_state: String,
+    /// APPROVED, REVIEW_REQUIRED, CHANGES_REQUESTED, or empty when no review is needed.
+    pub decision: String,
+    /// Review comments that are not resolved.
+    pub unresolved: usize,
+    pub checks_running: bool,
+    /// Rules of the base branch, only read when GitHub blocks the merge.
+    pub rules: Vec<String>,
     pub body: String,
     pub author: String,
     pub author_is_bot: bool,
@@ -277,6 +294,18 @@ impl GitHub<'_> {
         }
         Ok(out)
     }
+
+    /// Names of the rules on a branch, such as `update` when nobody may change it. Not
+    /// everyone may read them.
+    pub fn branch_rules(&self, repo: &str, branch: &str) -> Vec<String> {
+        // Slashes belong to the path here, but other signs could change the address.
+        let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) && !s.contains("..");
+        if !safe(repo) || !safe(branch) {
+            return vec![];
+        }
+        let path = format!("repos/{repo}/rules/branches/{}", branch.replace('/', "%2F"));
+        self.call(&[&path], None).map(|v| items(&v).map(|r| text(&r["type"])).collect()).unwrap_or_default()
+    }
 }
 
 fn text(v: &Value) -> String {
@@ -338,6 +367,7 @@ pub fn parse_item(n: &Value) -> Option<Item> {
         .collect();
     asked.sort();
     asked.dedup();
+    let unresolved = items(&n["reviewThreads"]["nodes"]).filter(|t| t["isResolved"] == false).count();
     let checks = &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
     Some(Item {
         node_id: text(&n["id"]),
@@ -347,12 +377,22 @@ pub fn parse_item(n: &Value) -> Option<Item> {
         title: text(&n["title"]),
         url: text(&n["url"]),
         open: n["state"] == "OPEN",
+        link: None,
+        keep: false,
         merged: n["state"] == "MERGED",
         merged_by: n["mergedBy"]["login"].as_str().map(Into::into),
         ready: n["state"] == "OPEN"
-            && n["isDraft"] == false
-            && n["reviewDecision"] == "APPROVED"
-            && n["mergeStateStatus"] == "CLEAN",
+            && matches!(n["mergeStateStatus"].as_str(), Some("CLEAN" | "HAS_HOOKS"))
+            && (n["reviewDecision"] == "APPROVED" || (n["reviewDecision"].is_null() && unresolved == 0 && reviewers.clone().count() == 0)),
+        draft: n["isDraft"] == true,
+        base: text(&n["baseRefName"]),
+        merge_state: text(&n["mergeStateStatus"]),
+        decision: text(&n["reviewDecision"]),
+        unresolved,
+        checks_running: items(checks).any(|c| {
+            c["state"] == "PENDING" || c["state"] == "EXPECTED" || (c["__typename"] == "CheckRun" && c["status"] != "COMPLETED")
+        }),
+        rules: vec![],
         body: text(&n["body"]),
         author: text(&n["author"]["login"]),
         author_is_bot: n["author"]["__typename"] == "Bot",

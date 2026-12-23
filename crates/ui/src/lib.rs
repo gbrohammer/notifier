@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use notifier_core::model::{Category, Kind, Status, Task};
+use notifier_core::boards::Stage;
 use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
 use notifier_core::config::Config;
@@ -39,8 +40,13 @@ struct State {
     prints: Vec<(i32, String)>,
 }
 
-fn general_asked(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--general")
+/// The settings page that was asked for, other than the tools.
+fn page_asked(args: &[String]) -> Option<i32> {
+    args.iter().find_map(|a| match a.as_str() {
+        "--general" => Some(1),
+        "--boards" => Some(2),
+        _ => None,
+    })
 }
 
 /// Opens the window and returns when it is closed.
@@ -54,8 +60,8 @@ pub fn run(args: &[String]) -> Result<()> {
     let ui = Main::new()?;
     // `notifier window --task 3` starts with that task open.
     let first_run = store.state("onboarded")?.is_none();
-    let setup = first_run || general_asked(args) || args.iter().any(|a| a == "--setup");
-    let general = general_asked(args);
+    let setup = first_run || page_asked(args).is_some() || args.iter().any(|a| a == "--setup");
+    let page = page_asked(args);
     let open = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--task", id] => id.parse().ok(),
         _ => None,
@@ -65,8 +71,8 @@ pub fn run(args: &[String]) -> Result<()> {
     let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, rows: Rc::default(), prints: vec![] }));
     ui.set_tasks(ModelRc::from(state.borrow().rows.clone()));
     ui.set_setup(setup);
-    ui.set_first_run(first_run && !general);
-    ui.set_section(i32::from(general));
+    ui.set_first_run(first_run && page.is_none());
+    ui.set_section(page.unwrap_or(0));
     refresh(&ui, &state);
     let checker = Checker::default();
     if setup {
@@ -231,6 +237,14 @@ pub fn run(args: &[String]) -> Result<()> {
     let r = run.clone();
     ui.on_check_now(move || r(&|s| s.store.set_state("sync_now", "1")));
     let r = run.clone();
+    ui.set_stages(model(Stage::ALL.iter().map(|x| x.label().into()).collect()));
+    ui.on_set_stage(move |project, status, i| {
+        r(&|s| match Stage::ALL.get(i as usize) {
+            Some(stage) => s.store.fix_board(&project, &status, *stage, now()),
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
     ui.on_set_ai_intake(move |on| r(&|s| s.store.set_state("ai_intake", if on { "on" } else { "off" })));
     let r = run.clone();
     let weak = ui.as_weak();
@@ -254,6 +268,8 @@ pub fn run(args: &[String]) -> Result<()> {
             s.store.set_state("update_now", "1")
         })
     });
+    let r = run.clone();
+    ui.on_install_update(move || r(&|s| s.store.set_state("update_now", "install")));
     ui.set_autostart(autostart::enabled());
     let weak = ui.as_weak();
     ui.on_set_autostart(move |on| {
@@ -293,6 +309,18 @@ pub fn run(args: &[String]) -> Result<()> {
                 return;
             }
             seen = version;
+            // The program was replaced: continue as the new one.
+            let installed = timed.borrow().store.state("update_installed").ok().flatten();
+            if installed.is_some_and(|v| !v.is_empty() && v != update::VERSION) {
+                let new = autostart::program().and_then(|p| Ok(std::process::Command::new(p).arg("window").spawn()?));
+                match new {
+                    Ok(_) => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    Err(e) => eprintln!("could not open the new window: {e}"),
+                }
+                return;
+            }
             refresh(&ui, &timed);
         }
     });
@@ -372,6 +400,27 @@ fn check(tool: Tool, all: bool) -> Result<()> {
         store.set_state("sync_now", "1")?;
     }
     Ok(())
+}
+
+fn board_rows(store: &Store) -> Result<Vec<BoardRow>> {
+    let boards = store.boards()?;
+    Ok(boards
+        .iter()
+        .map(|b| {
+            let sprints: Vec<String> = b.sprints.iter().map(|s| format!("{}: {} to {}", s.name, when::day(s.start + 1), when::day(s.end))).collect();
+            let statuses = b.flow.statuses.iter().filter_map(|s| b.meaning(&s.name)).map(|m| StageRow {
+                name: m.status.as_str().into(),
+                stage: Stage::ALL.iter().position(|x| *x == m.stage).unwrap_or(0) as i32,
+                sure: m.sure,
+            });
+            BoardRow {
+                project: b.project.as_str().into(),
+                name: b.name.as_str().into(),
+                sprint: if sprints.is_empty() { "No active sprint".into() } else { sprints.join("\n").into() },
+                statuses: model(statuses.collect()),
+            }
+        })
+        .collect())
 }
 
 fn tool_rows(store: &Store) -> Result<Vec<ToolRow>> {
@@ -500,10 +549,22 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     let last = s.store.state("github_last_sync").ok().flatten().and_then(|t| t.parse().ok());
     ui.set_last_check(last.map(|t| format!("Last checked {}.", when::show(t))).unwrap_or_default().into());
     ui.set_ai_intake(intake::enabled(&s.store).unwrap_or(false));
+    match board_rows(&s.store) {
+        Ok(rows) => {
+            let text = |rows: &[BoardRow]| -> String {
+                rows.iter().map(|b| format!("{}{}{}{:?}", b.project, b.name, b.sprint, b.statuses.iter().collect::<Vec<_>>())).collect()
+            };
+            if text(&ui.get_boards().iter().collect::<Vec<_>>()) != text(&rows) {
+                ui.set_boards(model(rows));
+            }
+        }
+        Err(e) => ui.set_problem(format!("{e:#}").into()),
+    }
     ui.set_activity(s.store.activity(now()).ok().flatten().unwrap_or_default().into());
     ui.set_ai_notes(notes::enabled(&s.store).unwrap_or(false));
     ui.set_ai_groups(groups::enabled(&s.store).unwrap_or(false));
     ui.set_auto_update(s.store.state("auto_update").ok().flatten().is_none_or(|v| v != "off"));
+    ui.set_update_ready(s.store.state("update_ready").ok().flatten().unwrap_or_default().into());
     ui.set_update_status(s.store.state("update_status").ok().flatten().unwrap_or_default().into());
     match (tool_rows(&s.store), s.store.tools()) {
         (Ok(rows), Ok(known)) => {

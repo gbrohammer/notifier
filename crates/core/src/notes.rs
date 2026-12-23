@@ -165,6 +165,7 @@ fn tell(item: &Item, me: &str) -> Vec<String> {
             let names: Vec<&str> = item.failing.iter().map(|f| f.0.as_str()).collect();
             out.push(format!("Failing checks: {}.", list(&names)));
         }
+        out.extend(crate::derive::blockers(item).into_iter().map(|b| format!("{}.", b.1)));
         let others: Vec<&str> = item.reviewers.iter().map(String::as_str).filter(|n| !is_me(n)).collect();
         if item.reviewers.iter().any(|n| is_me(n)) {
             out.push(match others.len() {

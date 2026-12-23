@@ -1,4 +1,5 @@
-//! Keeps the app up to date from its published GitHub releases, through `gh`.
+//! Updates the app from its published GitHub releases. With a signed-in `gh` the origin of the
+//! file is verified as well; without it, `curl` is enough.
 
 use crate::tools::{command, run};
 use anyhow::{Context, Result, bail, ensure};
@@ -27,6 +28,11 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct Asset {
     name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    /// `sha256:` and the checksum.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 impl Release {
@@ -68,11 +74,16 @@ fn wanted(r: &Release, current: &str, file: &str) -> bool {
 /// The newest published release, if it is newer than this program.
 pub fn find(gh: &str) -> Result<Option<Release>> {
     let (_, file) = target().context("this copy was built from source; update it the same way")?;
-    let mut c = command(gh);
     // "latest" leaves out drafts and pre-releases.
-    c.args(["api", "--hostname", "github.com", &format!("repos/{REPO}/releases/latest")]);
-    let out = run(c, None, Duration::from_secs(60))?;
-    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+    let path = format!("repos/{REPO}/releases/latest");
+    let limit = Duration::from_secs(60);
+    let mut c = command(gh);
+    c.args(["api", "--hostname", "github.com", &path]).env("GH_PROMPT_DISABLED", "1");
+    let out = match run(c, None, limit) {
+        Ok(out) if out.status.success() => out,
+        _ => run(curl(&format!("https://api.github.com/{path}"), 60), None, limit)?,
+    };
+    ensure!(out.status.success(), "could not ask GitHub for new versions: {}", String::from_utf8_lossy(&out.stderr).trim());
     let release: Release = serde_json::from_slice(&out.stdout).context("unexpected answer from GitHub")?;
     Ok(wanted(&release, VERSION, file).then_some(release))
 }
@@ -92,6 +103,29 @@ pub fn install(gh: &str, release: &Release) -> Result<()> {
     result
 }
 
+/// Is `gh` signed in, and new enough to check where a file was built?
+fn can_verify(gh: &str) -> bool {
+    let works = |args: &[&str]| {
+        let mut c = command(gh);
+        c.args(args).env("GH_PROMPT_DISABLED", "1");
+        run(c, None, Duration::from_secs(30)).is_ok_and(|o| o.status.success())
+    };
+    works(&["attestation", "verify", "--help"]) && works(&["auth", "token", "--hostname", "github.com"])
+}
+
+/// Part of Windows and macOS, and of nearly every Linux.
+fn curl(url: &str, seconds: u32) -> std::process::Command {
+    let mut c = command("curl");
+    c.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", &seconds.to_string(), url]);
+    c
+}
+
+fn checksum(data: &[u8]) -> String {
+    use sha2::Digest;
+    let hex: String = sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
 fn fetch(gh: &str, release: &Release, folder: &Path, file: &str) -> Result<PathBuf> {
     let path = folder.join(file);
     let ok = |c| -> Result<()> {
@@ -99,15 +133,26 @@ fn fetch(gh: &str, release: &Release, folder: &Path, file: &str) -> Result<PathB
         ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
         Ok(())
     };
-    let mut c = command(gh);
-    c.args(["release", "download", &release.tag_name, "-R", &format!("github.com/{REPO}"), "-p", file, "-O"]).arg(&path);
-    ok(c).context("downloading the update")?;
-    // GitHub signs a statement of which workflow built the file, and from which tag.
-    let mut c = command(gh);
-    c.args(["attestation", "verify"]).arg(&path);
-    c.args(["--hostname", "github.com", "-R", REPO, "--signer-workflow", WORKFLOW, "--deny-self-hosted-runners"]);
-    c.args(["--source-ref", &format!("refs/tags/{}", release.tag_name)]);
-    ok(c).context("the update could not be verified and was not installed")?;
+    if can_verify(gh) {
+        let mut c = command(gh);
+        c.args(["release", "download", &release.tag_name, "-R", &format!("github.com/{REPO}"), "-p", file, "-O"]).arg(&path);
+        ok(c).context("downloading the update")?;
+        // GitHub signs a statement of which workflow built the file, and from which tag.
+        let mut c = command(gh);
+        c.args(["attestation", "verify"]).arg(&path);
+        c.args(["--hostname", "github.com", "-R", REPO, "--signer-workflow", WORKFLOW, "--deny-self-hosted-runners"]);
+        c.args(["--source-ref", &format!("refs/tags/{}", release.tag_name)]);
+        ok(c).context("the update could not be verified and was not installed")?;
+    } else {
+        let asset = release.assets.iter().find(|a| a.name == file).context("the release has no file for this system")?;
+        let home = format!("https://github.com/{REPO}/releases/download/");
+        ensure!(asset.browser_download_url.starts_with(&home), "the update is not on the page of Notifier");
+        let mut c = curl(&asset.browser_download_url, 600);
+        c.arg("-o").arg(&path);
+        ok(c).context("downloading the update")?;
+        let sum = checksum(&std::fs::read(&path)?);
+        ensure!(asset.digest.as_deref() == Some(&sum), "the update was damaged on the way and was not installed");
+    }
 
     let (new, program) = if cfg!(target_os = "macos") {
         let mut c = command("ditto");
@@ -155,6 +200,11 @@ pub fn clean() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksums_look_like_those_of_github() {
+        assert_eq!(checksum(b"abc"), "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
 
     #[test]
     fn takes_only_newer_published_releases() {

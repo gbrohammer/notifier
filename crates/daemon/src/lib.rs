@@ -22,7 +22,7 @@ use std::time::Duration;
 const TICK: Duration = Duration::from_secs(60);
 /// Set for the program that takes over after an update.
 const RESTARTED: &str = "NOTIFIER_RESTARTED";
-const UPDATE_EVERY: i64 = 86400;
+const UPDATE_EVERY: i64 = 3600;
 /// At most this often, so that a busy hour does not cost a question per task.
 const GROUPS_EVERY: i64 = 600;
 const NOTES_EVERY: i64 = 60;
@@ -58,7 +58,9 @@ pub fn run() -> Result<()> {
         Popup::info("Notifier is up to date", &format!("Now running version {}.", update::VERSION)).show();
     }
     store.set_state("version", update::VERSION)?;
-    store.set_state("update_status", "")?;
+    for key in ["update_status", "update_ready", "update_installed", "update_now"] {
+        store.set_state(key, "")?;
+    }
 
     #[cfg(any(windows, target_os = "macos"))]
     return tray_native::run(move |proxy| {
@@ -83,7 +85,7 @@ pub fn run() -> Result<()> {
 }
 
 fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<String>)) -> Result<()> {
-    println!("started, checking GitHub every {} s", store.check_every(&config)?);
+    println!("started, checking every {} s", store.check_every(&config)?);
 
     let mut failures = 0;
     let mut last_sync = 0;
@@ -101,8 +103,12 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
         let now = notifier_core::now();
         let every = store.check_every(&config)?;
         let sync_now = store.state("sync_now")?.is_some_and(|s| s == "1");
-        if (sync_now || now >= last_sync + every) && !store.tool_is_off(Tool::Gh)? {
+        let due = sync_now || now >= last_sync + every;
+        if due {
             store.set_state("sync_now", "")?;
+            last_sync = now;
+        }
+        if due && !store.tool_is_off(Tool::Gh)? {
             store.set_activity("Checking GitHub", now)?;
             match sync::github(&mut store, &config) {
                 Ok(outcome) => {
@@ -129,7 +135,6 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
                     }
                 }
             }
-            last_sync = notifier_core::now();
             store.set_activity("", now)?;
         }
         if sync_now || now >= next_access {
@@ -139,13 +144,37 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
                     continue;
                 }
                 let (state, error) = h.tool.check(h.tool.name());
+                if state == Access::Ok && h.failures > 0 {
+                    continue;
+                }
                 h.update(&mut store, &config, state, &error);
             }
+        }
+        let ready = |tool: Tool| -> Result<bool> {
+            Ok(store.tools()?.iter().any(|t| t.tool == tool && matches!(t.access, Access::Ok | Access::Failing | Access::Unknown) && t.enabled != Some(false)))
+        };
+        let (atlassian, claude) = (ready(Tool::Twg)?, ready(Tool::Claude)?);
+        if due && atlassian {
+            store.set_activity("Reading Jira and Confluence", now)?;
+            match sync::atlassian(&mut store, &config, claude) {
+                Ok(outcome) => {
+                    others[0].update(&mut store, &config, Access::Ok, "");
+                    announce(outcome, &config);
+                }
+                Err(e) => {
+                    eprintln!("Jira and Confluence: {e:#}");
+                    let state = match Tool::Twg.check(Tool::Twg.name()).0 {
+                        Access::Ok => Access::Unknown,
+                        other => other,
+                    };
+                    others[0].update(&mut store, &config, state, &format!("{e:#}"));
+                }
+            }
+            store.set_activity("", now)?;
         }
         if let Err(e) = timers(&store, &config, now) {
             eprintln!("timers: {e:#}");
         }
-        let claude = store.tools()?.iter().any(|t| t.tool == Tool::Claude && t.access == Access::Ok && t.enabled != Some(false));
         if now >= next_groups && claude && groups::enabled(&store)? && groups::wanted(&store)? {
             next_groups = now + GROUPS_EVERY;
             store.set_activity("Claude is grouping your tasks", now)?;
@@ -174,21 +203,29 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
                 next_notes = now + 3600;
             }
         }
-        let asked = store.state("update_now")?.is_some_and(|s| s == "1");
-        let auto = store.state("auto_update")?.is_none_or(|s| s != "off") && update::supported();
-        if asked || (auto && now >= next_update && !store.tool_is_off(Tool::Gh)?) {
+        let asked = store.state("update_now")?.unwrap_or_default();
+        let look = store.state("auto_update")?.is_none_or(|s| s != "off") && update::supported() && now >= next_update;
+        if !asked.is_empty() || look {
             next_update = now + UPDATE_EVERY;
-            store.set_state("update_now", "")?;
-            store.set_activity("Looking for a new version", now)?;
-            let status = match update_app(&config) {
+            let install = asked == "install";
+            store.set_activity(if install { "Installing the new version" } else { "Looking for a new version" }, now)?;
+            match update_app(&store, &config, install) {
                 Ok(true) => return restart(),
-                Ok(false) => "This is the newest version.".into(),
+                Ok(false) => {}
                 Err(e) => {
                     eprintln!("update: {e:#}");
-                    format!("{e:#}")
+                    // Being offline for an hour is not worth a word.
+                    if !asked.is_empty() {
+                        store.set_state("update_status", &format!("{e:#}"))?;
+                    }
+                    if install {
+                        Popup::info("Notifier could not be updated", &format!("{e:#}")).show();
+                    }
                 }
-            };
-            store.set_state("update_status", &status)?;
+            }
+            if !asked.is_empty() {
+                store.set_state("update_now", "")?;
+            }
         }
         if now >= next_clean {
             store.clean(now).context("cleaning up")?;
@@ -217,11 +254,29 @@ fn pause(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Install the newest release, if it is newer than this program.
-fn update_app(config: &Config) -> Result<bool> {
-    let Some(release) = update::find(&config.gh)? else { return Ok(false) };
-    println!("updating to {}", release.version());
+/// Look for a newer release and offer it. It is installed only when the user asked for that.
+/// True when the program was replaced.
+fn update_app(store: &Store, config: &Config, install: bool) -> Result<bool> {
+    let Some(release) = update::find(&config.gh)? else {
+        store.set_state("update_ready", "")?;
+        store.set_state("update_status", "This is the newest version.")?;
+        return Ok(false);
+    };
+    let version = release.version();
+    if !install {
+        store.set_state("update_ready", version)?;
+        store.set_state("update_status", &format!("Version {version} is ready to install."))?;
+        if store.state("update_told")?.as_deref() != Some(version) {
+            store.set_state("update_told", version)?;
+            Popup::update(version).show();
+        }
+        return Ok(false);
+    }
+    println!("updating to {version}");
     update::install(&config.gh, &release)?;
+    // An open window runs from the old file. It sees this and starts again from the new one.
+    store.set_state("update_installed", version)?;
+    std::thread::sleep(Duration::from_secs(2));
     Ok(true)
 }
 
@@ -309,7 +364,7 @@ fn announce(outcome: Outcome, config: &Config) {
     let (wanted, other): (Vec<_>, Vec<_>) =
         outcome.fresh.into_iter().partition(|f| config.popups.iter().any(|p| p == f.kind.as_str()));
     if outcome.first || wanted.len() > MAX_POPUPS {
-        let title = if outcome.first { "Notifier is set up" } else { "Several things need you" };
+        let title = if outcome.first { "Notifier found your work" } else { "Several things need you" };
         let found = counts(wanted.iter().map(|f| f.kind));
         let found = if found.is_empty() { "Nothing needs you right now".into() } else { found };
         Popup::info(title, &format!("{found}. Run “notifier list” to see your tasks.")).show();
@@ -337,6 +392,8 @@ fn show_each(news: Vec<Fresh>, toast: bool) {
             Kind::ChangesRequested => "Changes requested",
             Kind::Approved => "Approved",
             Kind::Comment | Kind::BotComment => "New comment",
+            Kind::Moved => "Ticket moved",
+            Kind::Blocked => "Merge blocked",
             Kind::Created => "New task",
             Kind::Closed => "Task finished",
         };
@@ -361,10 +418,12 @@ fn counts(kinds: impl Iterator<Item = Kind>) -> String {
             Kind::ReviewRequested => "review request",
             Kind::Assigned => "assignment",
             Kind::BuildFailed => "failed build",
+            Kind::Blocked => "blocked merge",
             Kind::ChangesRequested => "change request",
             Kind::Approved => "approval",
             Kind::Comment => "comment",
             Kind::BotComment => "bot comment",
+            Kind::Moved => "moved ticket",
             Kind::Created => "new task",
             Kind::Closed => "finished task",
         };

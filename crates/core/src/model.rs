@@ -7,10 +7,14 @@ pub enum Kind {
     ReviewRequested,
     Assigned,
     BuildFailed,
+    /// Something keeps a pull request from being merged.
+    Blocked,
     ChangesRequested,
     Approved,
     Comment,
     BotComment,
+    /// A ticket got another status.
+    Moved,
     /// A task appeared without an event of its own. Not stored.
     Created,
     /// A task closed by itself. Not stored.
@@ -18,16 +22,18 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 13] = [
         Kind::Question,
         Kind::Mention,
         Kind::ReviewRequested,
         Kind::Assigned,
         Kind::BuildFailed,
+        Kind::Blocked,
         Kind::ChangesRequested,
         Kind::Approved,
         Kind::Comment,
         Kind::BotComment,
+        Kind::Moved,
         Kind::Created,
         Kind::Closed,
     ];
@@ -39,10 +45,12 @@ impl Kind {
             Kind::ReviewRequested => "review_requested",
             Kind::Assigned => "assigned",
             Kind::BuildFailed => "build_failed",
+            Kind::Blocked => "blocked",
             Kind::ChangesRequested => "changes_requested",
             Kind::Approved => "approved",
             Kind::Comment => "comment",
             Kind::BotComment => "bot_comment",
+            Kind::Moved => "moved",
             Kind::Created => "created",
             Kind::Closed => "closed",
         }
@@ -59,10 +67,12 @@ impl Kind {
             Kind::ReviewRequested => "Review",
             Kind::Assigned => "Assigned",
             Kind::BuildFailed => "Build",
+            Kind::Blocked => "Blocked",
             Kind::ChangesRequested => "Changes",
             Kind::Approved => "Approved",
             Kind::Comment => "Comment",
             Kind::BotComment => "Bot",
+            Kind::Moved => "Ticket",
             Kind::Created => "New",
             Kind::Closed => "Done",
         }
@@ -77,13 +87,14 @@ impl Kind {
                 | Kind::ReviewRequested
                 | Kind::Assigned
                 | Kind::BuildFailed
+                | Kind::Blocked
                 | Kind::ChangesRequested
         )
     }
 
     /// True for conditions that hold or stop holding, as opposed to one-off events.
     pub fn is_state(self) -> bool {
-        matches!(self, Kind::ReviewRequested | Kind::Assigned | Kind::BuildFailed)
+        matches!(self, Kind::ReviewRequested | Kind::Assigned | Kind::BuildFailed | Kind::Blocked)
     }
 }
 
@@ -220,6 +231,20 @@ pub struct Task {
     pub said: Option<String>,
     /// Claude has yet to look at it, see [`crate::intake`].
     pub looking: bool,
+    pub ticket: Option<TicketState>,
+    /// Where the user's own pull request stands.
+    pub standing: Option<String>,
+}
+
+/// Where the Jira ticket behind a task is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TicketState {
+    pub key: String,
+    /// As the team calls it.
+    pub status: String,
+    pub stage: crate::boards::Stage,
+    /// End of the sprint it is in.
+    pub sprint_end: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

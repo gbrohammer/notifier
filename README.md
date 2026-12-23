@@ -1,6 +1,7 @@
 # Notifier
 
-Turns GitHub mentions, review requests and failed builds into tasks that stay
+Turns GitHub, Jira and Confluence into one short to-do list: mentions, review
+requests, failed builds, blocked merges and the tickets assigned to you. Tasks stay
 until you handle them. See [PLAN.md](PLAN.md) for what comes next.
 
 ## Install
@@ -30,8 +31,8 @@ and helps to install them and sign in:
 | Tool | For | |
 |---|---|---|
 | `gh` | GitHub mentions, reviews and builds | required |
-| `twg` | Jira and Confluence (planned) | optional |
-| `claude` | explains tool errors; later, sums up tasks | optional |
+| `twg` | Jira tickets, and mentions in Jira and Confluence | optional |
+| `claude` | words, groups and sums up tasks, reads your Jira boards, explains tool errors | optional |
 
 Tools that are already there are switched on. Switch one off and it is no longer
 checked and never asks for anything. A badge on the gear shows when a tool needs you.
@@ -41,13 +42,47 @@ checked and never asks for anything. A badge on the gear shows when a tool needs
 Click the bell in the system tray to open or close the task window, on the right of
 the main screen. Esc closes it too. It only uses memory while it is open.
 
-The gear opens the settings: the tools, starting at login, and updates.
+The gear opens the settings: tools, boards, starting at login, how often to check
+(every 15 to 60 minutes) and updates.
+
+The icon left of a task shows what it asks of you: reply, review, code, fix, merge,
+test or look at a ticket. A click changes it. The number on the tray icon counts tasks
+with news you have not seen.
+
+## Your pull requests
+
+The line under a pull request says where it stands. Notifier tells you when a build
+fails, changes are requested, or something blocks the merge: conflicts, an outdated
+branch, open review comments or a rule on the target branch.
+
+## Jira
+
+Tickets assigned to you become tasks when they are in the active sprint of their team
+or already going on. Tickets on a board without sprints appear once they can be
+started. When a ticket moves, so does its task. Notifier never
+changes a ticket.
+
+Every team names its statuses differently, so Claude reads what each one means. See
+and correct that under Boards in the settings.
+
+## Claude
+
+Each of these can be switched off under General in the settings. Claude only gets the
+texts it needs, and can neither use tools nor change anything.
+
+- A task you type is corrected and gets a short title. Related pages on GitHub are
+  linked. If something is unclear, the task asks you a question. You can also add
+  context to any task.
+- Related tasks are grouped. Ungroup takes one out, and it stays out.
+- Finished and snoozed tasks get one sentence on how they ended or what they wait for.
 
 ## Updates
 
-Once a day, Notifier looks for a new release here. It installs a file only after
-checking that this repository's release workflow built it, then restarts itself. You
-can switch this off in the settings.
+Once an hour, Notifier looks for a new release here. When there is one, you get a
+message and an Update button next to the gear. Nothing is installed before you click
+it. With a signed-in `gh`, the update is only installed if this repository's release
+workflow built it; without `gh`, its checksum must match the one on GitHub. Notifier then
+restarts itself. You can switch the check off in the settings.
 
 ## Use
 
@@ -59,6 +94,8 @@ notifier add Call Tom --due "tomorrow 10:00"
 notifier start 3            # also: wait, todo, done
 notifier snooze 3 2h         # or: tomorrow, change (until something changes)
 notifier link 3 ABC-123
+notifier tell 3 It is about the login page   # add context, or answer a question
+notifier boards             # what the statuses of your Jira boards mean
 notifier service status     # also: install, uninstall
 ```
 

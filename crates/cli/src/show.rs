@@ -170,3 +170,19 @@ pub fn groups(store: &Store) -> Result<()> {
     }
     print(if out.is_empty() { "No tasks belong together.\n" } else { &out })
 }
+
+pub fn boards(store: &Store) -> Result<()> {
+    let mut out = String::new();
+    for b in store.boards()? {
+        out += &format!("{} ({})\n", paint(BOLD, &b.name), b.project);
+        for s in &b.sprints {
+            out += &format!("{}, {} to {}\n", s.name, when::day(s.start + 1), when::day(s.end));
+        }
+        for s in &b.flow.statuses {
+            let Some(m) = b.meaning(&s.name) else { continue };
+            out += &format!("  {:<28} {}{}\n", s.name, m.stage.label(), if m.sure { "" } else { " (not sure)" });
+        }
+        out += "\n";
+    }
+    print(if out.is_empty() { "No boards yet. Sign in to Jira and run: notifier sync\n" } else { &out })
+}

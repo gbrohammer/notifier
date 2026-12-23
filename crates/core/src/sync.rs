@@ -1,6 +1,8 @@
+use crate::atlassian::{Atlassian, Ticket};
+use crate::boards::{self, Board, Stage};
 use crate::config::Config;
 use crate::derive;
-use crate::github::GitHub;
+use crate::github::{GitHub, Item};
 use crate::model::Fresh;
 use crate::store::Store;
 use crate::tickets;
@@ -21,8 +23,8 @@ pub fn github(store: &mut Store, config: &Config) -> Result<Outcome> {
     let (me, found) = source.discover(&since.to_string())?;
 
     // After a change of rules, look at everything again.
-    let rules = config.rules();
-    let recheck = store.state("rules")?.as_deref() != Some(&rules);
+    let choices = config.rules();
+    let recheck = store.state("rules")?.as_deref() != Some(&choices);
 
     let mut ids: Vec<String> = vec![];
     for f in &found {
@@ -37,17 +39,232 @@ pub fn github(store: &mut Store, config: &Config) -> Result<Outcome> {
         }
     }
 
+    let mut items = source.details(&ids)?;
+    let own = |i: &Item| i.is_pr && i.open && i.author.eq_ignore_ascii_case(&me);
+    // Reading the page makes GitHub work out whether it can merge, which takes a moment.
+    let unknown: Vec<String> = items.iter().filter(|i| own(i) && i.merge_state == "UNKNOWN").map(|i| i.node_id.clone()).collect();
+    if !unknown.is_empty() {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        for again in source.details(&unknown)? {
+            if let Some(i) = items.iter_mut().find(|i| i.node_id == again.node_id) {
+                *i = again;
+            }
+        }
+    }
+    let mut rules: Vec<(String, Vec<String>)> = vec![];
+    for i in items.iter_mut().filter(|i| own(i) && i.merge_state == "BLOCKED") {
+        let repo = i.key.split('#').next().unwrap_or_default();
+        let place = format!("{repo}#{}", i.base);
+        if !rules.iter().any(|r| r.0 == place) {
+            rules.push((place.clone(), source.branch_rules(repo, &i.base)));
+        }
+        i.rules = rules.iter().find(|r| r.0 == place).map(|r| r.1.clone()).unwrap_or_default();
+    }
+
     let mut fresh = vec![];
-    for item in source.details(&ids)? {
+    for item in items {
         let events = derive::events(&item, &me, config, now);
         let mine = item.is_pr && item.author.eq_ignore_ascii_case(&me);
         let keys = tickets::find_keys(&format!("{} {}", item.title, item.branch), &config.ticket_projects);
         fresh.extend(store.apply(&item, mine, &events, &keys, first, now)?);
     }
-    store.set_state("rules", &rules)?;
+    store.set_state("rules", &choices)?;
     if first {
         store.set_state("github_first_sync", &now.to_string())?;
     }
     store.set_state("github_last_sync", &now.to_string())?;
     Ok(Outcome { first, fresh })
+}
+
+/// Boards are read again after this long, or when a status turns up that is not known.
+const BOARD_AGE: i64 = 86400;
+
+/// Read Jira and Confluence once and save what changed. `claude` allows asking Claude what
+/// the statuses of a board mean.
+pub fn atlassian(store: &mut Store, config: &Config, claude: bool) -> Result<Outcome> {
+    let now = crate::now();
+    let first = store.state("atlassian_first_sync")?.is_none();
+    let source = Atlassian;
+    let me = source.me()?;
+    let days = derive::MENTION_DAYS;
+    let (mine, named, pages) = std::thread::scope(|s| {
+        let mine = s.spawn(|| {
+            // Jira's "done" can mean "accepted, not released", so look at recent ones as well.
+            source.tickets(&format!("assignee = currentUser() AND (statusCategory != Done OR updated >= -{days}d) ORDER BY updated DESC"))
+        });
+        let named = s.spawn(|| source.tickets(&format!("comment ~ currentUser() AND updated >= -{days}d ORDER BY updated DESC")));
+        let pages = s.spawn(|| source.confluence(now));
+        let gone = || anyhow::anyhow!("the search stopped");
+        (mine.join().map_err(|_| gone()), named.join().map_err(|_| gone()), pages.join().map_err(|_| gone()))
+    });
+    let (mut mine, named) = (mine??, named??);
+    // Not everyone with Jira has Confluence.
+    let pages = pages?.unwrap_or_else(|e| {
+        eprintln!("Confluence: {e:#}");
+        vec![]
+    });
+
+    // Tickets that left the list: given to someone else, or finished some time ago.
+    let missing: Vec<String> = store.tracked_tickets()?.into_iter().filter(|k| !mine.iter().any(|t| t.key == *k)).collect();
+    for key in missing {
+        match source.tickets(&format!("key = {key}")) {
+            Ok(found) => match found.into_iter().find(|t| t.assignee == me) {
+                Some(t) => mine.push(t),
+                None => store.drop_ticket(&key, now)?,
+            },
+            // Jira says the same for a ticket that is gone and one the user may not see.
+            Err(e) if format!("{e:#}").contains("does not exist") => store.drop_ticket(&key, now)?,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let boards = read_boards(store, config, &mine, claude, now)?;
+    let mut in_sprint: Vec<(String, i64)> = vec![];
+    for sprint in boards.iter().flat_map(|b| &b.sprints) {
+        let tickets = source.tickets(&format!("assignee = currentUser() AND sprint = {}", sprint.id))?;
+        in_sprint.extend(tickets.into_iter().map(|t| (t.key, sprint.end)));
+    }
+
+    let tracked = store.tracked_tickets()?;
+    let mut fresh = vec![];
+    let mut read: Vec<&str> = vec![];
+    for t in &mine {
+        let Some(board) = boards.iter().find(|b| b.project == t.project) else { continue };
+        let Some(stage) = board.stage(&t.status) else { continue };
+        let sprint_end = in_sprint.iter().find(|s| s.0 == t.key).map(|s| s.1);
+        let known = tracked.contains(&t.key);
+        if !known && !wanted(t, stage, board, sprint_end) {
+            continue;
+        }
+        let mentions = if named.iter().any(|n| n.key == t.key) { new_mentions(store, t, &me, now)? } else { vec![] };
+        let item = Item { keep: !stage.is_over(), ..page(t) };
+        fresh.extend(store.apply(&item, false, &mentions, &[], first, now)?);
+        fresh.extend(store.follow_ticket(t, stage, sprint_end, first, now)?);
+        store.set_state(&format!("seen:{}", t.key), &t.updated)?;
+        read.push(&t.key);
+    }
+    // Mentions on tickets that are not a task of the user.
+    for t in &named {
+        if read.contains(&t.key.as_str()) || store.state(&format!("seen:{}", t.key))?.as_deref() == Some(&t.updated) {
+            continue;
+        }
+        let mentions = source.mentions(t, &me, now)?;
+        if !mentions.is_empty() {
+            fresh.extend(store.apply(&page(t), false, &mentions, &[], first, now)?);
+        }
+        store.set_state(&format!("seen:{}", t.key), &t.updated)?;
+    }
+    for (item, event) in pages {
+        // A page is changed often after it named someone, so only its first time counts.
+        if store.item_version(&item.node_id)?.is_none() {
+            fresh.extend(store.apply(&item, false, &[event], &[], first, now)?);
+        }
+    }
+    if let Some(site) = mine.iter().chain(&named).find_map(|t| t.url.split_once("/browse/")) {
+        store.address_tickets(site.0)?;
+    }
+    if first {
+        store.set_state("atlassian_first_sync", &now.to_string())?;
+    }
+    store.set_state("atlassian_last_sync", &now.to_string())?;
+    Ok(Outcome { first, fresh })
+}
+
+fn page(t: &Ticket) -> Item {
+    Item {
+        node_id: format!("jira:{}", t.key),
+        key: t.key.clone(),
+        title: t.summary.clone(),
+        url: t.url.clone(),
+        open: true,
+        updated_at: t.updated.clone(),
+        link: Some("ticket"),
+        ..Item::default()
+    }
+}
+
+/// All mentions on a ticket that has a task. Without a change there is nothing to read, but
+/// then nothing is passed on either, which would close no mention.
+fn new_mentions(store: &Store, t: &Ticket, me: &str, now: i64) -> Result<Vec<crate::model::Event>> {
+    if store.state(&format!("seen:{}", t.key))?.as_deref() == Some(&t.updated) {
+        return Ok(vec![]);
+    }
+    Atlassian.mentions(t, me, now)
+}
+
+/// Should this ticket become a task? Those in the sprint, and those that are going on. Without
+/// sprints, everything that is ready.
+fn wanted(t: &Ticket, stage: Stage, board: &Board, sprint_end: Option<i64>) -> bool {
+    if t.is_epic || stage.is_over() {
+        return false;
+    }
+    let going_on = matches!(stage, Stage::Working | Stage::Review | Stage::Testing | Stage::Waiting);
+    sprint_end.is_some() || going_on || (board.sprints.is_empty() && stage == Stage::Ready)
+}
+
+/// Boards of all projects in which the user has tickets.
+fn read_boards(store: &Store, config: &Config, tickets: &[Ticket], claude: bool, now: i64) -> Result<Vec<Board>> {
+    let mut known = store.boards()?;
+    let mut projects: Vec<&str> = tickets.iter().map(|t| t.project.as_str()).collect();
+    projects.sort();
+    projects.dedup();
+    for project in projects {
+        let own: Vec<&Ticket> = tickets.iter().filter(|t| t.project == project).collect();
+        let at = known.iter().position(|b| b.project == project);
+        if let Some(b) = at.map(|i| &known[i]) {
+            let complete = own.iter().all(|t| b.stage(&t.status).is_some());
+            let sprint_over = b.sprints.iter().any(|s| s.end < now);
+            let retry = claude && !b.read_by_claude;
+            if complete && !sprint_over && !retry && now - b.read_at < BOARD_AGE {
+                continue;
+            }
+        }
+        let mut examples: Vec<&Ticket> = vec![];
+        for t in &own {
+            if !examples.iter().any(|e| e.status == t.status) {
+                examples.push(t);
+            }
+        }
+        let keys: Vec<&str> = examples.iter().take(10).map(|t| t.key.as_str()).collect();
+        let flow = Atlassian.workflow(project, &keys)?;
+        let mut board = at.map(|i| known.remove(i)).unwrap_or_default();
+        board.project = project.into();
+        board.name = own[0].project_name.clone();
+        board.sprints = Atlassian.sprints(project)?;
+        board.read_at = now;
+        let same = |a: &boards::Workflow| a.statuses == flow.statuses;
+        if !same(&board.flow) || (claude && !board.read_by_claude) {
+            let read = if claude { boards::read(config, &flow) } else { Ok(boards::complete(&flow, vec![])) };
+            // Without an answer, guess for now and ask again next time.
+            board.read_by_claude = claude && read.is_ok();
+            board.meanings = read.unwrap_or_else(|e| {
+                eprintln!("reading the board {project}: {e:#}");
+                boards::complete(&flow, vec![])
+            });
+        }
+        board.flow = flow;
+        store.save_board(&board)?;
+        known.push(board);
+    }
+    Ok(known)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boards::Sprint;
+
+    #[test]
+    fn only_current_tickets_become_tasks() {
+        let t = Ticket::default();
+        let flow = Board::default();
+        let sprints = Board { sprints: vec![Sprint { id: 1, name: "S".into(), start: 0, end: 9 }], ..Board::default() };
+        assert!(wanted(&t, Stage::Ready, &sprints, Some(9)));
+        assert!(!wanted(&t, Stage::Ready, &sprints, None));
+        assert!(wanted(&t, Stage::Ready, &flow, None));
+        assert!(wanted(&t, Stage::Testing, &sprints, None));
+        assert!(!wanted(&t, Stage::Backlog, &flow, None));
+        assert!(!wanted(&t, Stage::Release, &sprints, Some(9)));
+        assert!(!wanted(&Ticket { is_epic: true, ..t }, Stage::Working, &sprints, Some(9)));
+    }
 }

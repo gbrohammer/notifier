@@ -1,6 +1,8 @@
 use crate::derive::excerpt;
 use crate::github::Item;
 use crate::model::*;
+use crate::atlassian::Ticket;
+use crate::boards::{Board, Stage};
 use crate::github::Hit;
 use crate::groups::{Group, Proposal};
 use crate::tools::{Access, Tool, ToolState};
@@ -114,6 +116,15 @@ CREATE TABLE talk (
 CREATE INDEX talk_task ON talk(task_id);
 ";
 
+const SCHEMA_6: &str = "
+CREATE TABLE boards (project TEXT PRIMARY KEY, data TEXT NOT NULL);
+ALTER TABLE tasks ADD COLUMN ticket_key TEXT;
+ALTER TABLE tasks ADD COLUMN ticket_status TEXT;
+ALTER TABLE tasks ADD COLUMN ticket_stage TEXT;
+ALTER TABLE tasks ADD COLUMN sprint_end INTEGER;
+ALTER TABLE tasks ADD COLUMN standing TEXT;
+";
+
 /// One line of the conversation about a task: a question, an answer or added context.
 #[derive(Debug, Clone)]
 pub struct Talk {
@@ -157,6 +168,13 @@ fn read_task(r: &Row) -> rusqlite::Result<Task> {
         note_for: r.get("note_for")?,
         said: r.get("said")?,
         looking: r.get("looking")?,
+        standing: r.get("standing")?,
+        ticket: match (r.get("ticket_key")?, r.get("ticket_status")?, r.get::<_, Option<String>>("ticket_stage")?) {
+            (Some(key), Some(status), Some(stage)) => Stage::parse(&stage)
+                .map(|stage| Ok::<_, rusqlite::Error>(TicketState { key, status, stage, sprint_end: r.get("sprint_end")? }))
+                .transpose()?,
+            _ => None,
+        },
     })
 }
 
@@ -185,7 +203,7 @@ impl Store {
         db.pragma_update(None, "cache_size", -512)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 5, "the database was made by a newer version of notifier");
+        ensure!(version <= 6, "the database was made by a newer version of notifier");
         if version < 1 {
             tx.execute_batch(SCHEMA_1)?;
         }
@@ -200,7 +218,10 @@ impl Store {
         }
         if version < 5 {
             tx.execute_batch(SCHEMA_5)?;
-            tx.pragma_update(None, "user_version", 5)?;
+        }
+        if version < 6 {
+            tx.execute_batch(SCHEMA_6)?;
+            tx.pragma_update(None, "user_version", 6)?;
         }
         tx.commit()?;
         Ok(Store { db })
@@ -234,7 +255,8 @@ impl Store {
     /// Items behind tasks that are still open.
     pub fn tracked_items(&self) -> Result<Vec<String>> {
         let mut q = self.db.prepare(
-            "SELECT node_id FROM items JOIN tasks ON tasks.id = task_id WHERE status <> 'done'",
+            "SELECT node_id FROM items JOIN tasks ON tasks.id = task_id
+             WHERE status <> 'done' AND instr(node_id, ':') = 0",
         )?;
         Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
     }
@@ -251,15 +273,18 @@ impl Store {
         now: i64,
     ) -> Result<Vec<Fresh>> {
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let link_kind = if item.is_pr { "pr" } else { "issue" };
+        let link_kind = item.link.unwrap_or(if item.is_pr { "pr" } else { "issue" });
+        // Tasks for pull requests link to tickets as well, so a ticket is only found by its id.
         let existing: Option<i64> = tx
             .query_row(
-                "SELECT task_id FROM links WHERE kind = ?1 AND ref = ?2 ORDER BY task_id DESC LIMIT 1",
-                [link_kind, &item.key],
+                "SELECT task_id FROM items WHERE node_id = ?1 AND task_id IS NOT NULL
+                 UNION ALL SELECT * FROM (SELECT task_id FROM links WHERE kind = ?2 AND ref = ?3 AND kind <> 'ticket'
+                                          ORDER BY task_id DESC LIMIT 1) LIMIT 1",
+                [&item.node_id, link_kind, &item.key],
                 |r| r.get(0),
             )
             .optional()?;
-        let own_open = mine && item.open;
+        let own_open = (mine || item.keep) && item.open;
         let wanted = own_open
             || events.iter().any(|e| {
                 !e.handled && matches!(e.kind, Kind::Mention | Kind::ReviewRequested | Kind::Assigned)
@@ -267,7 +292,7 @@ impl Store {
         let task_id = match existing {
             Some(id) => Some(id),
             None if wanted => {
-                let status = if own_open { Status::InProgress } else { Status::Todo };
+                let status = if mine && item.open { Status::InProgress } else { Status::Todo };
                 tx.execute(
                     "INSERT INTO tasks (title, status, auto, created_at, updated_at) VALUES (?1, ?2, 1, ?3, ?3)",
                     params![title_for(item, mine, events), status.as_str(), now],
@@ -294,6 +319,13 @@ impl Store {
             "UPDATE tasks SET mine = ?2, ready = ?3 WHERE id = ?1 AND (mine <> ?2 OR ready <> ?3)",
             params![task_id, mine, mine && item.ready],
         )?;
+        // GitHub works out in the background whether a merge is possible. Until then the last
+        // answer stands.
+        let unknown = item.open && item.merge_state == "UNKNOWN";
+        if link_kind == "pr" && !unknown {
+            let standing = crate::derive::standing(item).filter(|_| mine);
+            tx.execute("UPDATE tasks SET standing = ?2 WHERE id = ?1 AND standing IS NOT ?2", params![task_id, standing])?;
+        }
         for t in tickets {
             add_link(&tx, task_id, "ticket", t, "")?;
         }
@@ -350,7 +382,7 @@ impl Store {
             .collect::<Result<_, _>>()?;
         for (key, kind) in open_states {
             let state = Kind::parse(&kind).is_some_and(Kind::is_state);
-            if state && !events.iter().any(|e| e.key == key) {
+            if state && !events.iter().any(|e| e.key == key) && !(unknown && kind == Kind::Blocked.as_str()) {
                 tx.execute("UPDATE events SET resolved = 1, read = 1 WHERE key = ?1", [&key])?;
             }
         }
@@ -371,7 +403,7 @@ impl Store {
             fresh.push(news(Kind::Created, "Reopened", &item.url));
         }
         if done && (reopened || fresh.iter().any(|f| f.kind.needs_you())) {
-            let back = if own_open { Status::InProgress } else { Status::Todo };
+            let back = if mine && item.open { Status::InProgress } else { Status::Todo };
             set_status(&tx, task_id, back, false, now)?;
         } else if !done && waiting == 0 && !own_open {
             // Only tasks made from GitHub close by themselves, and only when nothing else on
@@ -476,7 +508,7 @@ impl Store {
         let mut q = self.db.prepare(
             "SELECT t.*, (SELECT max(CASE kind WHEN 'question' THEN 3 WHEN 'mention' THEN 3 WHEN 'build_failed' THEN 2 ELSE 1 END)
                           FROM events e WHERE e.task_id = t.id AND resolved = 0
-                          AND kind IN ('question', 'mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested')) AS rank
+                          AND kind IN ('question', 'mention', 'review_requested', 'assigned', 'build_failed', 'blocked', 'changes_requested')) AS rank
              FROM tasks t ORDER BY coalesce(rank, 0) DESC, due_at IS NULL, due_at, created_at DESC, id",
         )?;
         Ok(q.query_map([], read_task)?.collect::<Result<_, _>>()?)
@@ -553,6 +585,111 @@ impl Store {
         }
         tx.commit()?;
         self.task(id)
+    }
+
+    // --- tickets
+
+    pub fn boards(&self) -> Result<Vec<Board>> {
+        let mut q = self.db.prepare("SELECT data FROM boards ORDER BY project")?;
+        let rows: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(rows.iter().filter_map(|d| serde_json::from_str(d).ok()).collect())
+    }
+
+    pub fn save_board(&self, board: &Board) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO boards VALUES (?1, ?2) ON CONFLICT (project) DO UPDATE SET data = ?2",
+            [&board.project, &serde_json::to_string(board)?],
+        )?;
+        Ok(())
+    }
+
+    /// Set what a status means, by hand. Tasks follow at once.
+    pub fn fix_board(&mut self, project: &str, status: &str, stage: Stage, now: i64) -> Result<()> {
+        let mut board = self.boards()?.into_iter().find(|b| b.project == project).context("there is no such board")?;
+        board.fix(status, stage);
+        self.save_board(&board)?;
+        let tasks: Vec<i64> = self
+            .db
+            .prepare("SELECT id FROM tasks WHERE ticket_status = ?1 AND ticket_key LIKE ?2 || '-%' AND ticket_stage <> ?3")?
+            .query_map([status, project, stage.as_str()], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for id in tasks {
+            tx.execute("UPDATE tasks SET ticket_stage = ?2 WHERE id = ?1", params![id, stage.as_str()])?;
+            set_status(&tx, id, stage.task_status(), false, now)?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Keys of tickets behind open tasks.
+    pub fn tracked_tickets(&self) -> Result<Vec<String>> {
+        let mut q = self.db.prepare("SELECT ticket_key FROM tasks WHERE ticket_key IS NOT NULL AND status <> 'done' ORDER BY id")?;
+        Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Bring the task of a ticket up to date, after [`Store::apply`] made it. The task's status
+    /// follows only when the ticket moves, so what the user sets in between is kept.
+    pub fn follow_ticket(&mut self, t: &Ticket, stage: Stage, sprint_end: Option<i64>, baseline: bool, now: i64) -> Result<Vec<Fresh>> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut fresh = vec![];
+        // Other tasks that mention this ticket can now open it.
+        tx.execute("UPDATE links SET url = ?2 WHERE kind = 'ticket' AND ref = ?1 AND url = ''", [&t.key, &t.url])?;
+        let task: Option<i64> = tx
+            .query_row("SELECT task_id FROM items WHERE node_id = ?1", [format!("jira:{}", t.key)], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let Some(id) = task else { return Ok(fresh) };
+        let old = tx.query_row("SELECT * FROM tasks WHERE id = ?1", [id], read_task)?;
+        tx.execute(
+            "UPDATE tasks SET ticket_key = ?2, ticket_status = ?3, ticket_stage = ?4, sprint_end = ?5, title = ?6 WHERE id = ?1",
+            params![id, t.key, t.status, stage.as_str(), sprint_end, if old.ticket.is_some() || baseline { crate::derive::excerpt(&t.summary) } else { old.title.clone() }],
+        )?;
+        let moved = old.ticket.as_ref().is_some_and(|o| o.status != t.status);
+        if old.ticket.as_ref().is_none_or(|o| o.stage != stage) && old.status != stage.task_status() {
+            set_status(&tx, id, stage.task_status(), false, now)?;
+        }
+        if moved {
+            let text = format!("{} moved to {}", t.key, t.status);
+            tx.execute(
+                "INSERT INTO events (key, task_id, item, kind, text, url, at, seen_at) VALUES (?1, ?2, ?3, 'moved', ?4, ?5, ?6, ?6)
+                 ON CONFLICT DO NOTHING",
+                params![format!("moved:{}:{}:{}", t.key, t.status, t.updated), id, format!("jira:{}", t.key), text, t.url, now],
+            )?;
+            tx.execute("UPDATE tasks SET snoozed_until = NULL WHERE id = ?1 AND snoozed_until = ?2", params![id, UNTIL_CHANGE])?;
+            fresh.push(Fresh { task_id: id, task_title: old.title, kind: Kind::Moved, text, url: t.url.clone() });
+        }
+        tx.commit()?;
+        Ok(fresh)
+    }
+
+    /// Tickets named in a pull request get their address, when they are from a known project.
+    pub fn address_tickets(&self, site: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE links SET url = ?1 || '/browse/' || ref WHERE kind = 'ticket' AND url = ''
+             AND substr(ref, 1, instr(ref, '-') - 1) IN (SELECT project FROM boards)",
+            [site],
+        )?;
+        Ok(())
+    }
+
+    /// The ticket went to someone else, or the user cannot see it any more.
+    pub fn drop_ticket(&mut self, key: &str, now: i64) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let id: Option<i64> = tx
+            .query_row("SELECT id FROM tasks WHERE ticket_key = ?1 AND status <> 'done'", [key], |r| r.get(0))
+            .optional()?;
+        if let Some(id) = id {
+            tx.execute("UPDATE tasks SET ticket_key = NULL, ticket_status = NULL, ticket_stage = NULL, sprint_end = NULL WHERE id = ?1", [id])?;
+            let asked: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ?1 AND kind = 'mention' AND resolved = 0)",
+                [id],
+                |r| r.get(0),
+            )?;
+            if !asked {
+                set_status(&tx, id, Status::Done, false, now)?;
+            }
+        }
+        Ok(tx.commit()?)
     }
 
     // --- tasks that the user typed
@@ -686,7 +823,7 @@ impl Store {
 
     /// Pages on GitHub that belong to a task.
     pub fn items_of(&self, task: i64) -> Result<Vec<String>> {
-        let mut q = self.db.prepare("SELECT node_id FROM items WHERE task_id = ?1 ORDER BY node_id")?;
+        let mut q = self.db.prepare("SELECT node_id FROM items WHERE task_id = ?1 AND instr(node_id, ':') = 0 ORDER BY node_id")?;
         Ok(q.query_map([task], |r| r.get(0))?.collect::<Result<_, _>>()?)
     }
 
@@ -794,7 +931,7 @@ impl Store {
             &format!(
                 "snoozed_until IS NULL AND coalesce(reminded_at, 0) <= {limit} AND ?1 AND id IN (
                    SELECT task_id FROM events WHERE read = 0 AND resolved = 0 AND seen_at <= {limit}
-                   AND kind IN ('question', 'mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested'))"
+                   AND kind IN ('question', 'mention', 'review_requested', 'assigned', 'build_failed', 'blocked', 'changes_requested'))"
             ),
             "reminded_at = ?1",
             now,
@@ -854,6 +991,7 @@ fn set_status(tx: &Transaction, id: i64, status: Status, by_user: bool, now: i64
 }
 
 fn title_for(item: &Item, mine: bool, events: &[Event]) -> String {
+    let mine = mine || item.keep;
     let has = |k| events.iter().any(|e| e.kind == k && !e.handled);
     let title = excerpt(&item.title);
     if mine {
@@ -1140,6 +1278,43 @@ mod tests {
             s.set_state("check_minutes", minutes).unwrap();
             assert_eq!(s.check_every(&config).unwrap(), seconds);
         }
+    }
+
+    #[test]
+    fn a_ticket_task_follows_its_ticket() {
+        let mut s = Store::in_memory().unwrap();
+        let ticket = |status: &str| Ticket { key: "AB-1".into(), url: "https://j/AB-1".into(), summary: "Do it".into(), status: status.into(), updated: status.into(), ..Ticket::default() };
+        let page = |open| Item { node_id: "jira:AB-1".into(), key: "AB-1".into(), title: "Do it".into(), url: "https://j/AB-1".into(), open, link: Some("ticket"), keep: open, ..Item::default() };
+        // A pull request that names the ticket is another task, but gets the link.
+        s.apply(&item(1), true, &[], &["AB-1".into()], false, NOW).unwrap();
+        assert_eq!(s.apply(&page(true), false, &[], &[], false, NOW).unwrap().len(), 1);
+        s.follow_ticket(&ticket("To Do"), Stage::Ready, Some(NOW + 86400), false, NOW).unwrap();
+        assert_eq!(s.links(1).unwrap()[1].url, "https://j/AB-1");
+        let t = s.task(2).unwrap();
+        assert_eq!((t.status, t.ticket.unwrap().stage), (Status::Todo, Stage::Ready));
+        assert_eq!(s.tracked_tickets().unwrap(), ["AB-1"]);
+        assert_eq!(s.tracked_items().unwrap(), ["N1"]);
+        // The user's own status stays until the ticket moves.
+        s.set_status(2, Status::Waiting, NOW).unwrap();
+        s.apply(&page(true), false, &[], &[], false, NOW).unwrap();
+        assert!(s.follow_ticket(&ticket("To Do"), Stage::Ready, None, false, NOW).unwrap().is_empty());
+        assert_eq!(s.task(2).unwrap().status, Status::Waiting);
+        assert_eq!(s.follow_ticket(&ticket("Cooking"), Stage::Working, None, false, NOW).unwrap().len(), 1);
+        assert_eq!(s.task(2).unwrap().status, Status::InProgress);
+        // Another meaning for the status counts at once.
+        s.save_board(&Board { project: "AB".into(), ..Board::default() }).unwrap();
+        s.fix_board("AB", "Cooking", Stage::Waiting, NOW).unwrap();
+        assert_eq!(s.task(2).unwrap().status, Status::Waiting);
+        assert_eq!(s.boards().unwrap()[0].stage("Cooking"), Some(Stage::Waiting));
+        s.follow_ticket(&ticket("Out"), Stage::Release, None, false, NOW).unwrap();
+        let t = s.task(2).unwrap();
+        assert_eq!((t.status, t.done_by_user), (Status::Done, Some(false)));
+        // Sent back, and then given to someone else.
+        s.apply(&page(true), false, &[], &[], false, NOW).unwrap();
+        s.follow_ticket(&ticket("To Do"), Stage::Ready, None, false, NOW).unwrap();
+        assert_eq!(s.task(2).unwrap().status, Status::Todo);
+        s.drop_ticket("AB-1", NOW).unwrap();
+        assert_eq!(s.task(2).unwrap().status, Status::Done);
     }
 
     #[test]

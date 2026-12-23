@@ -34,19 +34,25 @@ pub struct Popup {
     setup: bool,
     /// Offer to answer in the window.
     answer: bool,
+    /// Offer to install a new version.
+    update: bool,
 }
 
 impl Popup {
     pub fn info(title: &str, body: &str) -> Popup {
-        Popup { task: None, title: title.into(), body: body.into(), brief: true, setup: false, answer: false }
+        Popup { task: None, title: title.into(), body: body.into(), brief: true, setup: false, answer: false, update: false }
     }
 
     pub fn task(id: i64, title: &str, body: &str, url: &str) -> Popup {
-        Popup { task: Some((id, url.into())), title: title.into(), body: body.into(), brief: false, setup: false, answer: false }
+        Popup { task: Some((id, url.into())), title: title.into(), body: body.into(), brief: false, setup: false, answer: false, update: false }
     }
 
     pub fn setup(title: &str, body: &str) -> Popup {
         Popup { brief: false, setup: true, ..Popup::info(title, body) }
+    }
+
+    pub fn update(version: &str) -> Popup {
+        Popup { brief: false, update: true, ..Popup::info(&format!("Notifier {version} is available"), "The update takes a few seconds.") }
     }
 
     /// A question from Claude. A click opens the task in the window, where it can be answered.
@@ -93,18 +99,26 @@ impl Popup {
             }
             n.timeout(Timeout::Never).action("setup", "Fix");
         }
+        if self.update {
+            if DEFAULT_ACTION {
+                n.action("default", "Update");
+            }
+            n.timeout(Timeout::Never).action("update", "Update");
+        }
         let handle = match n.show() {
             Ok(h) => h,
             Err(e) => return eprintln!("could not show a popup: {e}"),
         };
-                if self.setup || self.task.is_some() {
-            let (setup, answer) = (self.setup, self.answer);
+        if self.setup || self.update || self.task.is_some() {
+            let (setup, answer, update) = (self.setup, self.answer, self.update);
             let (id, url) = self.task.unwrap_or_default();
             // Waits for a click; ends when the popup closes.
             let wait = move || {
                 handle.wait_for_action(|action| {
                     let done = match action {
                         "default" | "setup" if setup => open_setup(),
+                        // The background program sees this within seconds.
+                        "default" | "update" if update => Store::open_default().and_then(|s| s.set_state("update_now", "install")),
                         "default" | "answer" if answer => open_task(id),
                         _ => act(action, id, &url),
                     };

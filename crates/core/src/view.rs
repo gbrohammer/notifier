@@ -1,6 +1,6 @@
 //! What the command-line tool and the window show about a task.
 
-use crate::model::{Category, Kind, Status, StoredEvent, Task};
+use crate::model::{Category, Kind, Status, StoredEvent, Task, TicketState};
 use crate::when;
 
 /// Colour of the badge: the most urgent thing among the new events.
@@ -37,10 +37,12 @@ pub fn category(task: &Task, events: &[StoredEvent]) -> Category {
     let over = task.status == Status::Done;
     if open(Kind::Mention) {
         Category::Reply
-    } else if task.mine && !over && (open(Kind::BuildFailed) || open(Kind::ChangesRequested)) {
+    } else if task.mine && !over && (open(Kind::BuildFailed) || open(Kind::Blocked) || open(Kind::ChangesRequested)) {
         Category::Fix
     } else if task.mine && !over && task.ready {
         Category::Merge
+    } else if let Some(t) = &task.ticket {
+        t.stage.category()
     } else if task.mine {
         Category::Coding
     } else if events.iter().any(|e| e.kind == Kind::ReviewRequested) {
@@ -62,11 +64,20 @@ pub fn line(task: &Task, events: &[StoredEvent]) -> Option<String> {
         return Some(format!("Due {}", when::show(due)));
     }
     let open = |e: &&StoredEvent| !e.resolved;
-    [Kind::Question, Kind::Mention, Kind::BuildFailed, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
+    [Kind::Question, Kind::Mention, Kind::BuildFailed, Kind::Blocked, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
         .into_iter()
         .find_map(|k| events.iter().filter(open).find(|e| e.kind == k))
-        .or_else(|| events.iter().find(open))
         .map(|e| e.text.clone())
+        .or_else(|| task.standing.clone())
+        .or_else(|| task.ticket.as_ref().map(ticket_line))
+        .or_else(|| events.iter().find(open).map(|e| e.text.clone()))
+}
+
+fn ticket_line(t: &TicketState) -> String {
+    match t.sprint_end {
+        Some(end) => format!("{}, {}. Sprint ends {}.", t.key, t.status, when::day(end)),
+        None => format!("{}, {}", t.key, t.status),
+    }
 }
 
 /// Where a task belongs in the list of finished and snoozed tasks, in the order shown.
@@ -114,7 +125,7 @@ pub fn put_away(tasks: Vec<Task>, now: i64) -> Vec<(Section, Task)> {
 pub fn away_line(task: &Task, events: &[StoredEvent]) -> String {
     let note = task.note.clone().filter(|n| !n.is_empty());
     if task.status == Status::Done {
-        return note.unwrap_or_else(|| {
+        return note.or_else(|| task.ticket.as_ref().map(|t| format!("{} is {}.", t.key, t.status))).unwrap_or_else(|| {
             match task.done_by_user {
                 Some(true) => "You marked it as done.",
                 Some(false) => "Closed by itself, nothing was asked of you any more.",

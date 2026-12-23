@@ -1,6 +1,7 @@
 //! Shared logic for the notifier daemon, command-line tool and window.
 
 pub mod ai;
+pub mod atlassian;
 pub mod autostart;
 pub mod boards;
 pub mod config;

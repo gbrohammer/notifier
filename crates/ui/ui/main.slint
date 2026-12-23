@@ -2,6 +2,8 @@ import { LineEdit, ScrollView, Switch, Palette, AboutSlint } from "std-widgets.s
 
 export struct EventRow { kind: string, text: string, when: string, url: string, tone: int, new: bool }
 export struct LinkRow { name: string, url: string }
+export struct StageRow { name: string, stage: int, sure: bool }
+export struct BoardRow { project: string, name: string, sprint: string, statuses: [StageRow] }
 export struct TalkRow { you: bool, text: string }
 export struct TaskRow {
     id: int, title: string, line: string, status: string, category: int,
@@ -145,6 +147,36 @@ component Event inherits Focusable {
 }
 
 component Heading inherits Text { font-size: 13px; font-weight: 700; color: Look.ink; }
+
+component StageButton inherits Focusable {
+    in property <StageRow> s;
+    in property <[string]> stages;
+    callback picked(int);
+    height: 32px; border-radius: 5px; label: root.s.name + ": " + root.stages[root.s.stage];
+    background: self.hover ? Look.rule : transparent;
+    clicked => { menu.show(); }
+    Text { x: 10px; text: root.stages[root.s.stage] + (root.s.sure ? "" : " (please check)"); font-size: 13px; color: root.s.sure ? Look.soft : Look.blue; }
+    menu := Menu { x: 0; y: root.height; choices: root.stages; picked(i) => { root.picked(i); } }
+}
+
+/// How one team works: the dates of its sprint, and what each of its statuses means.
+component BoardCard inherits Rectangle {
+    in property <BoardRow> b;
+    in property <[string]> stages;
+    callback pick(string, int);
+    background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
+    VerticalLayout {
+        padding: 16px; spacing: 4px;
+        Text { text: root.b.name + " (" + root.b.project + ")"; font-size: 15px; font-weight: 600; color: Look.ink; wrap: word-wrap; }
+        Text { text: root.b.sprint; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+        Rectangle { height: 6px; }
+        for s in root.b.statuses: HorizontalLayout {
+            spacing: 10px;
+            Text { horizontal-stretch: 1; width: 45%; text: s.name; font-size: 13px; color: Look.ink; vertical-alignment: center; overflow: elide; }
+            StageButton { horizontal-stretch: 1; s: s; stages: root.stages; picked(i) => { root.pick(s.name, i); } }
+        }
+    }
+}
 
 /// A line that moves while something is going on. It takes the place of the divider, so
 /// that nothing shifts when it comes and goes.
@@ -393,6 +425,9 @@ export component Main inherits Window {
     in property <string> last-check;
     callback pick-interval(int);
     callback check-now;
+    in property <[BoardRow]> boards;
+    in property <[string]> stages;
+    callback set-stage(string, string, int);
     in property <bool> ai-intake;
     callback set-ai-intake(bool);
     in property <bool> ai-notes;
@@ -401,6 +436,9 @@ export component Main inherits Window {
     callback set-ai-groups(bool);
     in property <string> version;
     in property <bool> can-update;
+    /// The newer version that can be installed.
+    in property <string> update-ready;
+    callback install-update();
     in property <bool> auto-update;
     in property <string> update-status;
     callback set-auto-update(bool);
@@ -438,6 +476,7 @@ export component Main inherits Window {
                     Text { height: 32px; text: "  Settings"; font-size: 20px; font-weight: 700; color: Look.ink; vertical-alignment: center; }
                     Rectangle { height: 10px; }
                     MenuItem { text: "Tools"; count: root.alerts; selected: root.section == 0; clicked => { root.section = 0; } }
+                    MenuItem { text: "Boards"; selected: root.section == 2; clicked => { root.section = 2; } }
                     MenuItem { text: "General"; selected: root.section == 1; clicked => { root.section = 1; } }
                 }
             }
@@ -448,7 +487,7 @@ export component Main inherits Window {
                     padding: 20px; padding-bottom: 16px; spacing: 6px;
                     HorizontalLayout {
                         spacing: 8px;
-                        Text { horizontal-stretch: 1; text: root.section == 1 ? "General" : root.first-run ? "Welcome to Notifier" : "Tools"; font-size: 20px; font-weight: 700; color: Look.ink; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; text: root.section == 1 ? "General" : root.section == 2 ? "Boards" : root.first-run ? "Welcome to Notifier" : "Tools"; font-size: 20px; font-weight: 700; color: Look.ink; vertical-alignment: center; }
                         if !root.first-run: Btn { label: "Back to tasks"; clicked => { root.show-setup(false); } }
                         CloseButton { clicked => { root.dismiss(); } }
                     }
@@ -493,7 +532,7 @@ export component Main inherits Window {
                             on: root.ai-notes; changed-to(on) => { root.set-ai-notes(on); }
                         }
                         if root.section == 1 && root.can-update: SwitchCard {
-                            title: "Update automatically"; text: "Installs new releases from GitHub, checked once a day.";
+                            title: "Look for new versions"; text: "Checks the releases on GitHub every hour. An Update button appears next to the settings; nothing is installed by itself.";
                             on: root.auto-update; changed-to(on) => { root.set-auto-update(on); }
                         }
                         if root.section == 1: HorizontalLayout {
@@ -502,6 +541,11 @@ export component Main inherits Window {
                             if root.can-update: VerticalLayout { alignment: center; Btn { label: "Check for updates"; clicked => { root.check-update(); } } }
                         }
                         if root.section == 1: HorizontalLayout { padding-top: 12px; alignment: start; AboutSlint { width: 120px; height: 90px; } }
+                        if root.section == 2: Text {
+                            text: root.boards.length > 0 ? "Found through your tickets. Claude read what each status means; click one to correct it." : "Your Jira boards appear here after the first check. Sign in to Jira under Tools.";
+                            font-size: 13px; color: Look.soft; wrap: word-wrap;
+                        }
+                        for b in root.section == 2 ? root.boards : []: BoardCard { b: b; stages: root.stages; pick(status, i) => { root.set-stage(b.project, status, i); } }
                         for t in root.section == 0 ? root.tools : []: ToolCard { t: t; fix => { root.fix-tool(t.name); } enable(on) => { root.enable-tool(t.name, on); } }
                         if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
                         if root.first-run: HorizontalLayout { alignment: start; Btn { label: root.ready ? "Go to my tasks" : "Skip for now"; primary: root.ready; clicked => { root.show-setup(false); } } }
@@ -514,6 +558,7 @@ export component Main inherits Window {
                 padding: 20px; padding-bottom: 16px; spacing: 14px;
                 HorizontalLayout {
                     Text { horizontal-stretch: 1; text: root.headline; font-size: 20px; font-weight: 700; color: Look.ink; vertical-alignment: center; }
+                    if root.update-ready != "": Btn { height: 32px; label: "Update"; primary: true; clicked => { root.install-update(); } }
                     GearButton { count: root.alerts; clicked => { root.show-setup(true); } }
                     CloseButton { clicked => { root.dismiss(); } }
                 }

@@ -92,8 +92,8 @@ impl Tool {
     pub fn purpose(self) -> &'static str {
         match self {
             Tool::Gh => "Finds mentions, reviews and builds. Required.",
-            Tool::Twg => "Will add mentions and tickets from Atlassian. Optional.",
-            Tool::Claude => "Groups related tasks and explains errors. Task titles and error texts are sent to it. Optional.",
+            Tool::Twg => "Finds your tickets and mentions in comments and pages. Optional.",
+            Tool::Claude => "Groups and words your tasks, and reads how your Jira boards work. Optional.",
         }
     }
 

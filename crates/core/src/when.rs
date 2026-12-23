@@ -118,6 +118,12 @@ pub fn show(at: i64) -> String {
     }
 }
 
+/// The day of a moment, such as `Sun 3 Jan`. Midnight counts as the end of the day before.
+pub fn day(at: i64) -> String {
+    let Ok(ts) = jiff::Timestamp::from_second(at - 1) else { return String::new() };
+    ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%a %-d %b").to_string()
+}
+
 /// Whole calendar days between two moments, in the local time zone.
 pub fn days_ago(at: i64, now: i64) -> i32 {
     let day = |s| jiff::Timestamp::from_second(s).map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).date());
