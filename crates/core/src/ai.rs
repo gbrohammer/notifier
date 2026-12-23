@@ -7,7 +7,6 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::process::Command;
 use std::time::Duration;
 
 const TIME_LIMIT: Duration = Duration::from_secs(90);
@@ -22,7 +21,7 @@ pub struct Advice {
 }
 
 fn ask<T: DeserializeOwned>(config: &Config, system: &str, input: &str, schema: &Value) -> Result<T> {
-    let mut cmd = Command::new("claude");
+    let mut cmd = crate::tools::command("claude");
     cmd.args(["-p", "--model", &config.ai_model, "--output-format", "json"])
         .args(["--json-schema", &schema.to_string(), "--system-prompt", system])
         .args(["--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"])
@@ -55,7 +54,7 @@ pub fn explain_error(config: &Config, tool: &str, error: &str) -> Result<Advice>
         user_must_act: true only if it will not pass by itself, for example missing permission, an \
         expired sign-in, single sign-on that needs approval, or a tool that needs an update. False for \
         network trouble, outages and rate limits. \
-        title: a task title of at most 8 words, starting with a verb. \
+        title: what is wrong, in at most 8 words. \
         fix: one or two short sentences, 40 words at most, saying what is wrong and what to do, with the exact command if \
         you are sure of it. If the cause is unclear, say so instead of guessing.";
     let input = format!("Tool: {tool}\nError output:\n{}", clean(error, 3000));

@@ -1,0 +1,82 @@
+# Pushing a tag such as v0.2.0 builds every system and publishes the release.
+# packaging/release.sh does that. The app updates itself from these releases and only accepts
+# files that this workflow has built, so keep its name.
+name: Release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # The oldest system available, so that the program also runs on older ones.
+          - { os: ubuntu-22.04, file: Notifier-linux-x86_64.AppImage }
+          - { os: windows-2025, file: Notifier-windows-x86_64.exe }
+          - { os: macos-26, file: Notifier-macos-universal.zip }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked
+      - name: Linux
+        if: runner.os == 'Linux'
+        env:
+          NOTIFIER_RPATH: $ORIGIN/../lib
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy imagemagick libxkbcommon-x11-0 libxcb-xkb1 libxcursor1 libxi6 libxrender1 libxfixes3 libxext6
+          cargo build --release --locked -p notifier
+          packaging/linux.sh target/release/notifier "${{ matrix.file }}"
+          ./"${{ matrix.file }}" --appimage-extract-and-run --version
+      - name: Windows
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release --locked -p notifier --target x86_64-pc-windows-msvc
+          cp target/x86_64-pc-windows-msvc/release/notifier.exe "${{ matrix.file }}"
+      - name: macOS
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          cargo build --release --locked -p notifier --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create -output notifier target/{aarch64,x86_64}-apple-darwin/release/notifier
+          packaging/macos.sh notifier "${GITHUB_REF_NAME#v}" out
+          out/Notifier.app/Contents/MacOS/notifier --version
+          ditto -c -k --keepParent out/Notifier.app "${{ matrix.file }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: files/*
+      - run: gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "Notifier ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

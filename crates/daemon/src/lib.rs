@@ -3,9 +3,12 @@
 mod popup;
 #[cfg(target_os = "linux")]
 mod tray;
+#[cfg(any(windows, target_os = "macos"))]
+mod tray_native;
+mod window;
 
 use anyhow::{Context, Result};
-use notifier_core::ai;
+use notifier_core::{ai, autostart, update};
 use notifier_core::config::{self, Config};
 use notifier_core::model::{Fresh, Kind};
 use notifier_core::store::Store;
@@ -15,6 +18,9 @@ use popup::Popup;
 use std::time::Duration;
 
 const TICK: Duration = Duration::from_secs(15);
+/// Set for the program that takes over after an update.
+const RESTARTED: &str = "NOTIFIER_RESTARTED";
+const UPDATE_EVERY: i64 = 86400;
 const MAX_WAIT: i64 = 15 * 60;
 /// How often to ask the other tools whether they are signed in, and how often while one is not.
 const ACCESS_EVERY: i64 = 3600;
@@ -24,17 +30,59 @@ const ASK_AFTER: u32 = 3;
 /// More new items than this in one go are shown as a single popup.
 const MAX_POPUPS: usize = 3;
 
-fn main() -> Result<()> {
-    let config = Config::load()?;
-    let mut store = Store::open_default()?;
+/// Runs until the user quits. If it is running already, only opens the window.
+pub fn run() -> Result<()> {
+    let store = Store::open_default()?;
     let lock = std::fs::File::create(config::data_dir()?.join("daemon.lock"))?;
-    if lock.try_lock().is_err() {
-        anyhow::bail!("notifier-daemon is already running");
+    // After an update, the previous version may need a moment to end.
+    let restarted = std::env::var_os(RESTARTED).is_some();
+    let mut tries = if restarted { 40 } else { 0 };
+    while tries > 0 && lock.try_lock().is_err() {
+        std::thread::sleep(Duration::from_millis(250));
+        tries -= 1;
     }
-    println!("started, checking GitHub every {} s", config.poll_seconds);
+    if !restarted && lock.try_lock().is_err() || restarted && tries == 0 {
+        window::start(&[])?;
+        return Ok(());
+    }
+    let config = Config::load()?;
+    if store.state("onboarded")?.is_none() {
+        // Collected in the background, so that a closed window does not linger as a process.
+        let mut first = window::start(&[])?;
+        std::thread::spawn(move || first.wait());
+    }
+    popup::register();
+    update::clean();
+    if store.state("version")?.is_some_and(|v| v != update::VERSION) {
+        Popup::info("Notifier is up to date", &format!("Now running version {}.", update::VERSION)).show();
+    }
+    store.set_state("version", update::VERSION)?;
+    store.set_state("update_status", "")?;
 
+    #[cfg(any(windows, target_os = "macos"))]
+    return tray_native::run(move |proxy| {
+        let result = work(config, store, |needs, problem| {
+            let _ = proxy.send_event(tray_native::Msg::State(needs, problem));
+        });
+        if let Err(e) = result {
+            eprintln!("{e:#}");
+            Popup::info("Notifier stopped", &format!("{e:#}")).show();
+            std::process::exit(1);
+        }
+    });
     #[cfg(target_os = "linux")]
-    let tray = tray::start();
+    {
+        let tray = tray::start();
+        work(config, store, |needs, problem| {
+            if let Some(tray) = &tray {
+                tray::update(tray, needs, problem);
+            }
+        })
+    }
+}
+
+fn work(config: Config, mut store: Store, show: impl Fn(usize, Option<String>)) -> Result<()> {
+    println!("started, checking GitHub every {} s", config.poll_seconds);
 
     let normal = config.poll_seconds as i64;
     let mut wait = normal;
@@ -42,12 +90,14 @@ fn main() -> Result<()> {
     let mut next_sync = 0;
     let mut next_clean = 0;
     let mut next_access = 0;
+    // Not at once: at login the network may not be up yet.
+    let mut next_update = notifier_core::now() + 120;
     let mut gh = Health::new(Tool::Gh);
     let mut others = [Health::new(Tool::Twg), Health::new(Tool::Claude)];
     loop {
         // Wall-clock times, so that a laptop waking from sleep checks at once.
         let now = notifier_core::now();
-        if now >= next_sync {
+        if now >= next_sync && !store.tool_is_off(Tool::Gh)? {
             match sync::github(&mut store, &config) {
                 Ok(outcome) => {
                     if failures > 0 {
@@ -64,11 +114,12 @@ fn main() -> Result<()> {
                         Access::Ok => Access::Unknown,
                         other => other,
                     };
-                    let known = gh.update(&mut store, &config, state, &format!("{e:#}"));
+                    gh.update(&mut store, &config, state, &format!("{e:#}"));
                     eprintln!("GitHub check failed: {e:#}");
                     // While signed out, look often, so that signing in works at once.
                     wait = if matches!(state, Access::SignedOut | Access::Missing) { normal } else { (wait * 2).min(MAX_WAIT) };
                     // Silence would look the same as "nothing new".
+                    let known = store.tools()?.iter().any(|t| t.tool == Tool::Gh && t.problem.is_some());
                     if failures == 5 && !known {
                         Popup::info("Notifier cannot reach GitHub", &format!("{e:#}. It keeps trying.")).show();
                     }
@@ -79,6 +130,9 @@ fn main() -> Result<()> {
         if now >= next_access {
             next_access = now + ACCESS_EVERY;
             for h in &mut others {
+                if store.tool_is_off(h.tool)? {
+                    continue;
+                }
                 let (state, error) = h.tool.check(h.tool.name());
                 h.update(&mut store, &config, state, &error);
                 if matches!(state, Access::SignedOut | Access::Unknown) {
@@ -89,16 +143,48 @@ fn main() -> Result<()> {
         if let Err(e) = timers(&store, &config, now) {
             eprintln!("timers: {e:#}");
         }
+        let asked = store.state("update_now")?.is_some_and(|s| s == "1");
+        let auto = store.state("auto_update")?.is_none_or(|s| s != "off") && update::supported();
+        if asked || (auto && now >= next_update && !store.tool_is_off(Tool::Gh)?) {
+            next_update = now + UPDATE_EVERY;
+            store.set_state("update_now", "")?;
+            let status = match update_app(&config) {
+                Ok(true) => return restart(),
+                Ok(false) => "This is the newest version.".into(),
+                Err(e) => {
+                    eprintln!("update: {e:#}");
+                    format!("{e:#}")
+                }
+            };
+            store.set_state("update_status", &status)?;
+        }
         if now >= next_clean {
             store.clean(now).context("cleaning up")?;
             next_clean = now + 86400;
         }
-        #[cfg(target_os = "linux")]
-        if let Some(tray) = &tray {
-            tray::update(tray, store.count_needing_you(now)?);
-        }
+        let problem = store.tools()?.into_iter().find_map(|t| t.problem);
+        show(store.count_needing_you(now)?, problem);
         std::thread::sleep(TICK);
     }
+}
+
+/// Install the newest release, if it is newer than this program.
+fn update_app(config: &Config) -> Result<bool> {
+    let Some(release) = update::find(&config.gh)? else { return Ok(false) };
+    println!("updating to {}", release.version());
+    update::install(&config.gh, &release)?;
+    Ok(true)
+}
+
+/// Continue as the version that is now in place.
+fn restart() -> Result<()> {
+    let by_systemd = cfg!(target_os = "linux") && std::env::var_os("INVOCATION_ID").is_some() && autostart::enabled();
+    if by_systemd && autostart::systemctl(&["restart", "--no-block", autostart::UNIT]).is_ok() {
+        // systemd ends this process.
+        std::thread::sleep(Duration::from_secs(60));
+    }
+    std::process::Command::new(autostart::program()?).arg("daemon").env(RESTARTED, "1").spawn()?;
+    std::process::exit(0);
 }
 
 /// Health of one command-line tool.
@@ -114,38 +200,40 @@ impl Health {
         Health { tool, failures: 0, asked: String::new() }
     }
 
-    /// Keep the task about this tool up to date. Returns whether the user has to act.
-    fn update(&mut self, store: &mut Store, config: &Config, state: Access, error: &str) -> bool {
-        let name = self.tool.name();
+    /// Save the state of the tool, and tell the user about a new problem.
+    fn update(&mut self, store: &mut Store, config: &Config, state: Access, error: &str) {
         self.failures = if state == Access::Unknown { self.failures + 1 } else { 0 };
-        let problem = match state {
-            Access::Unknown => match self.advice(config, error) {
-                Some(p) => Some(p),
-                // Not understood, or it passes by itself: leave things as they are.
-                None => return store.tool_has_problem(name).unwrap_or(false),
+        let claude_on = !store.tool_is_off(Tool::Claude).unwrap_or(false);
+        let (state, problem) = match state {
+            Access::Unknown => match self.advice(config, claude_on, error) {
+                Some(advice) => (Access::Failing, Some(advice)),
+                None => (state, None),
             },
             _ => {
                 self.asked.clear();
-                self.tool.problem(state)
+                (state, self.tool.problem(state))
             }
         };
-        let act = problem.is_some();
-        match store.set_tool_problem(name, problem, notifier_core::now()) {
-            Ok(Some(new)) => {
-                println!("{name}: {}", new.text);
-                announce(Outcome { first: false, fresh: vec![new] }, config);
+        match store.set_tool(self.tool, state, problem, notifier_core::now()) {
+            Ok(Some(text)) => {
+                println!("{}: {text}", self.tool.name());
+                // The setup page is on screen already.
+                if store.state("onboarded").is_ok_and(|s| s.is_none()) {
+                    return;
+                }
+                Popup::setup(&format!("{} needs your attention", self.tool.service()), &text).show();
             }
             Ok(None) => {}
-            Err(e) => eprintln!("{name}: {e:#}"),
+            Err(e) => eprintln!("{}: {e:#}", self.tool.name()),
         }
-        act
     }
 
     /// Ask Claude about an error that keeps coming back, once per different error.
-    fn advice(&mut self, config: &Config, error: &str) -> Option<(String, String)> {
+    fn advice(&mut self, config: &Config, claude_on: bool, error: &str) -> Option<String> {
         // Numbers such as times and ids differ each time.
         let same: String = error.chars().filter(|c| !c.is_ascii_digit()).collect();
         let ask = config.ai_errors
+            && claude_on
             && self.tool != Tool::Claude
             && self.failures >= ASK_AFTER
             && !same.trim().is_empty()
@@ -155,7 +243,7 @@ impl Health {
         }
         self.asked = same;
         match ai::explain_error(config, self.tool.name(), error) {
-            Ok(a) if a.user_must_act => Some((a.title, format!("{} (suggested by Claude)", a.fix))),
+            Ok(a) if a.user_must_act => Some(format!("{}. {} (suggested by Claude)", a.title.trim_end_matches('.'), a.fix)),
             Ok(a) => {
                 println!("{}: {} (should pass by itself)", self.tool.name(), a.title);
                 None
@@ -199,10 +287,6 @@ fn show_each(news: Vec<Fresh>, toast: bool) {
             Kind::ChangesRequested => "Changes requested",
             Kind::Approved => "Approved",
             Kind::Comment | Kind::BotComment => "New comment",
-            Kind::SignIn => {
-                Popup::task(f.task_id, &f.task_title, &f.text, "").show();
-                continue;
-            }
             Kind::Created => "New task",
             Kind::Closed => "Task finished",
         };
@@ -230,7 +314,6 @@ fn counts(kinds: impl Iterator<Item = Kind>) -> String {
             Kind::Approved => "approval",
             Kind::Comment => "comment",
             Kind::BotComment => "bot comment",
-            Kind::SignIn => "sign-in",
             Kind::Created => "new task",
             Kind::Closed => "finished task",
         };

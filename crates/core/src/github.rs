@@ -2,7 +2,6 @@ use crate::config::Config;
 use crate::tools;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::process::Command;
 use std::time::Duration;
 
 const DETAILS_PER_CALL: usize = 20;
@@ -92,7 +91,7 @@ pub struct GitHub<'a> {
 
 impl GitHub<'_> {
     fn call(&self, args: &[&str], input: Option<&Value>) -> Result<Value> {
-        let mut cmd = Command::new(&self.config.gh);
+        let mut cmd = crate::tools::command(&self.config.gh);
         cmd.arg("api").args(args).env("GH_PROMPT_DISABLED", "1");
         let out = tools::run(cmd, input.map(serde_json::to_vec).transpose()?, TIME_LIMIT)?;
         // GraphQL can fail for one organisation and still answer for the rest. gh then exits

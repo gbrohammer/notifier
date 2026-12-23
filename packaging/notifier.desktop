@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Notifier
+Comment=Mentions, reviews and tasks in one list
+Exec=notifier
+Icon=notifier
+Categories=Utility;
+Terminal=false

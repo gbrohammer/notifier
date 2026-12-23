@@ -9,7 +9,7 @@ failed builds and ticket changes become tasks that stay until you handle them.
   already signed in to. It stores no tokens.
 - Popups are rare. Direct mentions, review requests, assignments and failed
   builds on your own PRs pop up. Everything else is a badge.
-- AI is optional and off by default. Everything works without it.
+- AI is optional. Everything works without it.
 - Missing data never closes a task. Only a definite answer from the source does.
 
 ## Parts
@@ -17,9 +17,9 @@ failed builds and ticket changes become tasks that stay until you handle them.
 | Part | Job |
 |---|---|
 | `notifier-core` | database, sources, rules |
-| `notifier-daemon` | polls, shows popups and reminders, tray icon |
-| `notifier` | command-line tool |
-| `notifier-ui` | Slint window, only in memory while open |
+| `notifier-daemon` | polls, shows popups and reminders, tray icon, updates |
+| `notifier-ui` | Slint window, its own process, only in memory while open |
+| `notifier` | the one program, with all of the above and the command line |
 
 | Source | Through |
 |---|---|
@@ -46,12 +46,17 @@ failed builds and ticket changes become tasks that stay until you handle them.
 - Mentions stay until ticked off, or until you reply in the same thread.
 - A build failure clears when the check passes.
 - A new mention or review request reopens a finished task.
-- A tool that is signed out becomes a task, which closes after signing in.
-
+- A tool that is signed out or missing shows on the Tools page and as a badge on the
+  gear, not as a task. A tool that is switched off is left alone.
 - Snooze: 3 hours, end of day (17:00), tomorrow (9:00), or until something changes.
 - Every new or changed task shows a short message. Those that need you stay on screen.
 - Unexpected tool errors are explained by Claude, on by default. The error text is
   sent; nothing Claude suggests is run.
+
+## Settings page
+
+Menu on the left, panel on the right. Tools: installed, signed in, on or off; also the
+first page a new user sees. General: start at login, updates, version.
 
 ## Ticket status changes (step 2)
 

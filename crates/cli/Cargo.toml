@@ -8,4 +8,5 @@ publish.workspace = true
 notifier-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-directories.workspace = true
+notifier-daemon = { path = "../daemon" }
+notifier-ui = { path = "../ui" }

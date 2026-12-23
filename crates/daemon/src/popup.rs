@@ -1,6 +1,28 @@
-use notifier_core::model::Status;
-use notifier_core::store::Store;
+use notifier_core::{model::Status, store::Store};
 use notify_rust::{Notification, Timeout};
+
+#[cfg(windows)]
+const APP_ID: &str = "GBrohammer.Notifier";
+
+/// Linux wants the click on the popup itself declared; elsewhere it would be a second button.
+const DEFAULT_ACTION: bool = cfg!(target_os = "linux");
+
+/// Give popups the app's name.
+pub fn register() {
+    #[cfg(windows)]
+    {
+        let key = format!(r"HKCU\Software\Classes\AppUserModelId\{APP_ID}");
+        let mut c = notifier_core::tools::command("reg");
+        c.args(["add", &key, "/v", "DisplayName", "/d", "Notifier", "/f"]);
+        if let Err(e) = c.output() {
+            eprintln!("popups will not carry the app's name: {e}");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(e) = notify_rust::set_application("io.github.gbrohammer.notifier") {
+        eprintln!("popups will not carry the app's name: {e}");
+    }
+}
 
 /// A desktop popup, optionally about one task.
 pub struct Popup {
@@ -8,15 +30,21 @@ pub struct Popup {
     title: String,
     body: String,
     brief: bool,
+    /// Offer to open the tools page.
+    setup: bool,
 }
 
 impl Popup {
     pub fn info(title: &str, body: &str) -> Popup {
-        Popup { task: None, title: title.into(), body: body.into(), brief: true }
+        Popup { task: None, title: title.into(), body: body.into(), brief: true, setup: false }
     }
 
     pub fn task(id: i64, title: &str, body: &str, url: &str) -> Popup {
-        Popup { task: Some((id, url.into())), title: title.into(), body: body.into(), brief: false }
+        Popup { task: Some((id, url.into())), title: title.into(), body: body.into(), brief: false, setup: false }
+    }
+
+    pub fn setup(title: &str, body: &str) -> Popup {
+        Popup { brief: false, setup: true, ..Popup::info(title, body) }
     }
 
     /// Disappears by itself after a few seconds.
@@ -29,28 +57,44 @@ impl Popup {
         let mut n = Notification::new();
         n.appname("Notifier").summary(&self.title).body(&escape(&self.body));
         n.icon("preferences-desktop-notification");
+        #[cfg(windows)]
+        n.app_id(APP_ID);
         if let Some((_, url)) = &self.task {
             if !self.brief {
                 // Stays on screen until dealt with, so that it cannot be missed.
                 n.timeout(Timeout::Never);
             }
             if !url.is_empty() {
-                n.action("default", "Open").action("open", "Open");
+                if DEFAULT_ACTION {
+                    n.action("default", "Open");
+                }
+                n.action("open", "Open");
             }
             if !self.brief {
                 n.action("snooze", "Snooze…").action("done", "Done");
             }
         }
+        if self.setup {
+            if DEFAULT_ACTION {
+                n.action("default", "Fix");
+            }
+            n.timeout(Timeout::Never).action("setup", "Fix");
+        }
         let handle = match n.show() {
             Ok(h) => h,
             Err(e) => return eprintln!("could not show a popup: {e}"),
         };
-        #[cfg(all(unix, not(target_os = "macos")))]
-        if let Some((id, url)) = self.task {
+                if self.setup || self.task.is_some() {
+            let setup = self.setup;
+            let (id, url) = self.task.unwrap_or_default();
             // Waits for a click; ends when the popup closes.
             let wait = move || {
                 handle.wait_for_action(|action| {
-                    if let Err(e) = act(action, id, &url) {
+                    let done = match action {
+                        "default" | "setup" if setup => open_setup(),
+                        _ => act(action, id, &url),
+                    };
+                    if let Err(e) = done {
                         eprintln!("popup action {action}: {e:#}");
                     }
                 })
@@ -59,9 +103,13 @@ impl Popup {
                 eprintln!("popup buttons will not work: {e}");
             }
         }
-        #[cfg(not(all(unix, not(target_os = "macos"))))]
-        let _ = handle;
     }
+}
+
+/// Show the tools page. If the window is open already, its top line leads there.
+fn open_setup() -> anyhow::Result<()> {
+    crate::window::start(&["--setup"])?.wait()?;
+    Ok(())
 }
 
 fn act(action: &str, id: i64, url: &str) -> anyhow::Result<()> {
@@ -83,7 +131,6 @@ fn act(action: &str, id: i64, url: &str) -> anyhow::Result<()> {
 }
 
 /// A second popup with the snooze choices as buttons.
-#[cfg(all(unix, not(target_os = "macos")))]
 fn ask_how_long(id: i64) -> anyhow::Result<()> {
     let title = Store::open_default()?.task(id)?.title;
     let choices = notifier_core::when::snooze_choices_now();
@@ -101,12 +148,10 @@ fn ask_how_long(id: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(all(unix, not(target_os = "macos"))))]
-fn ask_how_long(_: i64) -> anyhow::Result<()> {
-    Ok(())
-}
-
 /// Popups accept simple markup, and the text comes from other people.
 fn escape(s: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        return s.into();
+    }
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }

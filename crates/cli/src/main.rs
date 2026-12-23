@@ -1,4 +1,6 @@
-mod service;
+// On Windows, a console program would open a console window next to the app.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod show;
 
 use anyhow::{Context, Result, bail};
@@ -6,7 +8,8 @@ use clap::{Parser, Subcommand};
 use notifier_core::config::Config;
 use notifier_core::model::Status;
 use notifier_core::store::Store;
-use notifier_core::{now, open_url, sync, tickets, when};
+use notifier_core::{autostart, now, open_url, sync, tickets, tools, when};
+use std::process::Command;
 
 /// Your tasks, mentions and reviews in one list.
 #[derive(Parser)]
@@ -51,22 +54,81 @@ enum Cmd {
     Open { id: i64 },
     /// Link a ticket key or a web page
     Link { id: i64, target: String },
+    /// Check whether gh, twg and claude are installed and signed in
+    Tools,
     /// Check GitHub now
     Sync,
     /// Run in the background at login
     Service {
         #[command(subcommand)]
-        action: service::Action,
+        action: Action,
+    },
+    /// Watch in the background, with the tray icon
+    Daemon,
+    /// Open the task window
+    Window {
+        /// Open this task
+        #[arg(long)]
+        task: Option<i64>,
+        /// Open the settings
+        #[arg(long)]
+        setup: bool,
+        /// Open the general settings
+        #[arg(long)]
+        general: bool,
     },
 }
 
+#[derive(Subcommand)]
+enum Action {
+    /// Start now and at every login
+    Install,
+    /// Stop, and no longer start at login
+    Uninstall,
+    /// Show whether it is running
+    Status,
+}
+
+/// Was the app started from a desktop, not from a terminal or a script?
+fn from_desktop() -> bool {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+        }
+        const PARENT: u32 = u32::MAX;
+        // SAFETY: takes no pointers. Fails when the parent has no console.
+        unsafe { AttachConsole(PARENT) == 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::IsTerminal;
+        !(std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal())
+    }
+}
+
 fn main() -> Result<()> {
+    if let Some(path) = tools::search_path() {
+        // SAFETY: no other thread is running yet.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+    let desktop = from_desktop();
     let args = Args::parse();
-    if let Some(Cmd::Service { action }) = args.command {
-        return service::run(action);
+    let command = args.command.unwrap_or(if desktop { Cmd::Daemon } else { Cmd::List { all: false } });
+    match command {
+        Cmd::Service { action } => return service(action),
+        Cmd::Daemon => return notifier_daemon::run(),
+        Cmd::Window { task, setup, general } => {
+            let mut args = vec![];
+            args.extend(task.map(|id| vec!["--task".to_string(), id.to_string()]).unwrap_or_default());
+            args.extend(setup.then(|| "--setup".to_string()));
+            args.extend(general.then(|| "--general".to_string()));
+            return notifier_ui::run(&args);
+        }
+        _ => {}
     }
     let mut store = Store::open_default()?;
-    match args.command.unwrap_or(Cmd::List { all: false }) {
+    match command {
         Cmd::List { all } => show::list(&store, all)?,
         Cmd::Show { id } => {
             show::one(&store, id)?;
@@ -110,12 +172,41 @@ fn main() -> Result<()> {
             }
             println!("Linked {target} to task {id}");
         }
+        Cmd::Tools => show::tools(&mut store, &Config::load()?)?,
         Cmd::Sync => {
             let outcome = sync::github(&mut store, &Config::load()?)?;
             println!("{} new", outcome.fresh.len());
             show::list(&store, false)?;
         }
-        Cmd::Service { .. } => unreachable!("handled above"),
+        Cmd::Service { .. } | Cmd::Daemon | Cmd::Window { .. } => unreachable!("handled above"),
+    }
+    Ok(())
+}
+
+fn service(action: Action) -> Result<()> {
+    let linux = cfg!(target_os = "linux");
+    match action {
+        Action::Install => {
+            autostart::set(true)?;
+            if linux {
+                autostart::systemctl(&["restart", autostart::UNIT])?;
+            } else {
+                Command::new(autostart::program()?).arg("daemon").spawn()?;
+            }
+            println!("Running, and will start at login.");
+        }
+        Action::Uninstall => {
+            if linux {
+                autostart::systemctl(&["stop", autostart::UNIT])?;
+            }
+            autostart::set(false)?;
+            println!("No longer starts at login. Your tasks are kept.");
+        }
+        Action::Status if linux => {
+            // systemctl reports a stopped service through its exit code; the text is enough.
+            Command::new("systemctl").args(["--user", "--no-pager", "status", autostart::UNIT]).status()?;
+        }
+        Action::Status => println!("Starts at login: {}", if autostart::enabled() { "yes" } else { "no" }),
     }
     Ok(())
 }

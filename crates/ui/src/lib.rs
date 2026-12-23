@@ -4,16 +4,22 @@ use anyhow::{Context, Result};
 use notifier_core::model::{Kind, Status};
 use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
-use notifier_core::{config, now, open_url, when};
+use notifier_core::config::Config;
+use notifier_core::tools::{Access, Tool};
+use notifier_core::{config, autostart, now, open_url, tools, update, when};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 slint::include_modules!();
 
 const WIDTH: f64 = 480.0;
+/// The settings page has a menu on the left.
+const SETTINGS_WIDTH: f64 = 720.0;
 const MARGIN: f64 = 12.0;
 /// Room for a panel at the bottom or top of the screen.
 const PANEL: f64 = 56.0;
@@ -26,7 +32,12 @@ struct State {
     shown: String,
 }
 
-fn main() -> Result<()> {
+fn general_asked(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--general")
+}
+
+/// Opens the window and returns when it is closed.
+pub fn run(args: &[String]) -> Result<()> {
     let store = Store::open_default()?;
     let lock = std::fs::File::create(config::data_dir()?.join("ui.lock"))?;
     if lock.try_lock().is_err() {
@@ -34,14 +45,23 @@ fn main() -> Result<()> {
     }
     select_backend()?;
     let ui = Main::new()?;
-    // `notifier-ui --task 3` starts with that task open.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `notifier window --task 3` starts with that task open.
+    let first_run = store.state("onboarded")?.is_none();
+    let setup = first_run || general_asked(args) || args.iter().any(|a| a == "--setup");
+    let general = general_asked(args);
     let open = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--task", id] => id.parse().ok(),
         _ => None,
     };
     let state = Rc::new(RefCell::new(State { store, open, show_done: false, shown: String::new() }));
+    ui.set_setup(setup);
+    ui.set_first_run(first_run && !general);
+    ui.set_section(i32::from(general));
     refresh(&ui, &state);
+    let checker = Checker::default();
+    if setup {
+        checker.start(&ui, true);
+    }
 
     // Run something on the state, then show the result or the error.
     let run = {
@@ -116,6 +136,56 @@ fn main() -> Result<()> {
             Ok(())
         })
     });
+    let r = run.clone();
+    ui.on_refresh(move || r(&|_| Ok(())));
+    let (r, weak, check) = (run.clone(), ui.as_weak(), checker.clone());
+    ui.on_show_setup(move |on| {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_setup(on);
+        ui.set_first_run(false);
+        ui.window().with_winit_window(|w| place(&ui, w));
+        if on {
+            check.start(&ui, true);
+        }
+        r(&|s| s.store.set_state("onboarded", "1"));
+    });
+    let r = run.clone();
+    ui.on_fix_tool(move |name| {
+        r(&|s| {
+            let known = s.store.tools()?;
+            let Some(t) = known.iter().find(|t| name == t.tool.name()) else { return Ok(()) };
+            match t.tool.command(t.access) {
+                Some(command) => tools::run_in_terminal(command),
+                None => open_url(t.tool.page()),
+            }
+        })
+    });
+    let r = run.clone();
+    ui.on_enable_tool(move |name, on| {
+        r(&|s| match Tool::parse(&name) {
+            Some(tool) => s.store.enable_tool(tool, on, now()),
+            None => Ok(()),
+        })
+    });
+    ui.set_version(update::VERSION.into());
+    ui.set_can_update(update::supported());
+    let r = run.clone();
+    ui.on_set_auto_update(move |on| r(&|s| s.store.set_state("auto_update", if on { "on" } else { "off" })));
+    let r = run.clone();
+    ui.on_check_update(move || {
+        // The background program does the work, because it is the one to restart.
+        r(&|s| {
+            s.store.set_state("update_status", "Checking…")?;
+            s.store.set_state("update_now", "1")
+        })
+    });
+    ui.set_autostart(autostart::enabled());
+    let weak = ui.as_weak();
+    ui.on_set_autostart(move |on| {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_problem(autostart::set(on).err().map(|e| format!("{e:#}")).unwrap_or_default().into());
+        ui.set_autostart(autostart::enabled());
+    });
     let end = state.clone();
     ui.on_dismiss(move || {
         let s = end.borrow();
@@ -129,6 +199,10 @@ fn main() -> Result<()> {
     let weak = ui.as_weak();
     timer.start(TimerMode::Repeated, Duration::from_secs(3), move || {
         if let Some(ui) = weak.upgrade() {
+            // Notice an install or sign-in soon after it happens.
+            if ui.get_setup() {
+                checker.start(&ui, false);
+            }
             refresh(&ui, &state);
         }
     });
@@ -154,6 +228,89 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Asks the tools for their state in the background.
+#[derive(Clone, Default)]
+struct Checker {
+    busy: Arc<AtomicBool>,
+}
+
+impl Checker {
+    /// Check every tool, or only those that were not ready last time.
+    fn start(&self, ui: &Main, all: bool) {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (busy, weak) = (self.busy.clone(), ui.as_weak());
+        std::thread::spawn(move || {
+            std::thread::scope(|s| {
+                for tool in Tool::ALL {
+                    s.spawn(move || {
+                        if let Err(e) = check(tool, all) {
+                            eprintln!("{}: {e:#}", tool.name());
+                        }
+                    });
+                }
+            });
+            busy.store(false, Ordering::Release);
+            let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_refresh());
+        });
+    }
+}
+
+fn check(tool: Tool, all: bool) -> Result<()> {
+    let mut store = Store::open_default()?;
+    let old = store.tools()?.into_iter().find(|t| t.tool == tool).map(|t| t.access);
+    if store.tool_is_off(tool)? || (!all && old == Some(Access::Ok)) {
+        return Ok(());
+    }
+    let (access, _) = tool.check(Config::load()?.program(tool));
+    // The daemon knows more about a tool that is signed in but keeps failing.
+    if access == Access::Ok && old == Some(Access::Failing) {
+        return Ok(());
+    }
+    store.set_tool(tool, access, tool.problem(access), now())?;
+    Ok(())
+}
+
+fn tool_rows(store: &Store) -> Result<Vec<ToolRow>> {
+    let known = store.tools()?;
+    Ok(Tool::ALL
+        .into_iter()
+        .map(|tool| {
+            let state = known.iter().find(|t| t.tool == tool);
+            let access = state.map(|t| t.access);
+            let off = state.is_some_and(|t| t.enabled == Some(false));
+            let command = access.and_then(|a| tool.command(a)).filter(|_| !off).unwrap_or_default();
+            ToolRow {
+                name: tool.name().into(),
+                service: format!("{} ({})", tool.service(), tool.name()).into(),
+                purpose: tool.purpose().into(),
+                status: if off { "Off" } else { access.map_or("Checking…", Access::label) }.into(),
+                // Signed out and missing speak for themselves.
+                problem: state.filter(|t| t.access == Access::Failing).and_then(|t| t.problem.clone()).unwrap_or_default().into(),
+                command: command.into(),
+                fix: match access {
+                    _ if off => "",
+                    Some(Access::Missing) if command.is_empty() => "Open install page",
+                    Some(Access::Missing) => "Install",
+                    Some(Access::SignedOut) => "Sign in",
+                    _ => "",
+                }
+                .into(),
+                tone: match access {
+                    _ if off => 2,
+                    Some(Access::Ok) => 0,
+                    Some(Access::SignedOut | Access::Failing) => 1,
+                    Some(Access::Missing) if tool.required() => 1,
+                    _ => 2,
+                },
+                found: state.is_some_and(|t| t.enabled.is_some()),
+                enabled: !off,
+            }
+        })
+        .collect())
+}
+
 fn select_backend() -> Result<()> {
     #[allow(unused_mut)]
     let mut selector = slint::BackendSelector::new();
@@ -163,6 +320,14 @@ fn select_backend() -> Result<()> {
         use winit::platform::x11::EventLoopBuilderExtX11;
         let mut events = winit::event_loop::EventLoop::with_user_event();
         events.with_x11();
+        selector = selector.with_winit_event_loop_builder(events);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // No icon in the Dock.
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        let mut events = winit::event_loop::EventLoop::with_user_event();
+        events.with_activation_policy(ActivationPolicy::Accessory);
         selector = selector.with_winit_event_loop_builder(events);
     }
     selector
@@ -175,7 +340,12 @@ fn select_backend() -> Result<()> {
                 use winit::platform::x11::{WindowAttributesExtX11, WindowType};
                 a.with_x11_window_type(vec![WindowType::Utility]).with_name("notifier", "notifier")
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(windows)]
+            {
+                use winit::platform::windows::WindowAttributesExtWindows;
+                a.with_skip_taskbar(true)
+            }
+            #[cfg(target_os = "macos")]
             a
         })
         .select()?;
@@ -198,7 +368,7 @@ fn place(ui: &Main, window: &winit::window::Window) {
     let scale = window.scale_factor();
     let px = |v: f64| (v * scale).round() as i32;
     let (size, at) = (m.size(), m.position());
-    let width = px(WIDTH).min(size.width as i32);
+    let width = px(if ui.get_setup() { SETTINGS_WIDTH } else { WIDTH }).min(size.width as i32);
     let height = (size.height as i32 - 2 * px(PANEL)).max(px(300.0));
     ui.window().set_size(PhysicalSize::new(width as u32, height as u32));
     let x = at.x + size.width as i32 - width - px(MARGIN);
@@ -209,6 +379,19 @@ fn place(ui: &Main, window: &winit::window::Window) {
 
 fn refresh(ui: &Main, state: &RefCell<State>) {
     let mut s = state.borrow_mut();
+    ui.set_auto_update(s.store.state("auto_update").ok().flatten().is_none_or(|v| v != "off"));
+    ui.set_update_status(s.store.state("update_status").ok().flatten().unwrap_or_default().into());
+    match (tool_rows(&s.store), s.store.tools()) {
+        (Ok(rows), Ok(known)) => {
+            // Replace the lists only after a change, so that focus stays where it is.
+            if !slint::Model::iter(&ui.get_tools()).eq(rows.iter().cloned()) {
+                ui.set_ready(rows.first().is_some_and(|gh| gh.tone == 0));
+                ui.set_tools(model(rows));
+            }
+            ui.set_alerts(known.iter().filter(|t| t.problem.is_some()).count() as i32);
+        }
+        (Err(e), _) | (_, Err(e)) => ui.set_problem(format!("{e:#}").into()),
+    }
     match rows(&s) {
         Err(e) => ui.set_problem(format!("{e:#}").into()),
         Ok((headline, footer, tasks)) => {
@@ -296,7 +479,7 @@ fn event_row(r: &view::Row, now: i64) -> EventRow {
     let e = r.event;
     let tone = match e.kind {
         _ if e.resolved => 3,
-        Kind::BuildFailed | Kind::SignIn => 1,
+        Kind::BuildFailed => 1,
         k if k.needs_you() => 2,
         _ => 3,
     };

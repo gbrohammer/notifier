@@ -1,6 +1,7 @@
 use crate::derive::excerpt;
 use crate::github::Item;
 use crate::model::*;
+use crate::tools::{Access, Tool, ToolState};
 use crate::when::UNTIL_CHANGE;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -67,6 +68,18 @@ CREATE TABLE rules (
 CREATE TABLE sync_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
+/// Tools have their own page. Before, a signed-out tool was a task.
+const SCHEMA_2: &str = "
+CREATE TABLE tools (
+  name TEXT PRIMARY KEY,
+  state TEXT NOT NULL,
+  problem TEXT,
+  enabled INTEGER,
+  checked_at INTEGER NOT NULL
+);
+DELETE FROM tasks WHERE id IN (SELECT task_id FROM events WHERE kind = 'sign_in');
+";
+
 pub struct Store {
     db: Connection,
 }
@@ -106,10 +119,13 @@ impl Store {
         db.pragma_update(None, "cache_size", -512)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 1, "the database was made by a newer version of notifier");
+        ensure!(version <= 2, "the database was made by a newer version of notifier");
         if version < 1 {
             tx.execute_batch(SCHEMA_1)?;
-            tx.pragma_update(None, "user_version", 1)?;
+        }
+        if version < 2 {
+            tx.execute_batch(SCHEMA_2)?;
+            tx.pragma_update(None, "user_version", 2)?;
         }
         tx.commit()?;
         Ok(Store { db })
@@ -292,71 +308,59 @@ impl Store {
         Ok(fresh)
     }
 
-    /// Is there an open sign-in or install task for this tool?
-    pub fn tool_has_problem(&self, tool: &str) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM events WHERE key = ?1 AND resolved = 0)",
-            [format!("tool:{tool}")],
-            |r| r.get(0),
-        )?)
+    /// Last known states, in a fixed order. Tools never checked are left out.
+    pub fn tools(&self) -> Result<Vec<ToolState>> {
+        let mut out = vec![];
+        for tool in Tool::ALL {
+            let row = self
+                .db
+                .query_row("SELECT state, problem, enabled FROM tools WHERE name = ?1", [tool.name()], |r| {
+                    let access = Access::parse(&r.get::<_, String>(0)?);
+                    Ok(ToolState { tool, access, problem: r.get(1)?, enabled: r.get(2)? })
+                })
+                .optional()?;
+            out.extend(row);
+        }
+        Ok(out)
     }
 
-    /// Open or close the task for a tool that needs the user. `problem` is a title and an
-    /// explanation. Returns something only when the problem is new.
-    pub fn set_tool_problem(
-        &mut self,
-        tool: &str,
-        problem: Option<(String, String)>,
-        now: i64,
-    ) -> Result<Option<Fresh>> {
-        let key = format!("tool:{tool}");
+    /// Has the user switched this tool off?
+    pub fn tool_is_off(&self, tool: Tool) -> Result<bool> {
+        Ok(self.tools()?.iter().any(|t| t.tool == tool && t.enabled == Some(false)))
+    }
+
+    pub fn enable_tool(&self, tool: Tool, on: bool, now: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO tools (name, state, enabled, checked_at) VALUES (?1, 'unknown', ?2, ?3)
+             ON CONFLICT (name) DO UPDATE SET enabled = ?2, problem = CASE WHEN ?2 THEN problem END",
+            params![tool.name(), on, now],
+        )?;
+        Ok(())
+    }
+
+    /// Save the state of a tool. Returns the problem if there was none before. A tool is
+    /// switched on when it is first found. An unknown state does not replace what is known.
+    pub fn set_tool(&mut self, tool: Tool, access: Access, problem: Option<String>, now: i64) -> Result<Option<String>> {
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let old: Option<(i64, bool)> = tx
-            .query_row("SELECT task_id, resolved FROM events WHERE key = ?1", [&key], |r| {
+        let old: Option<(bool, Option<bool>)> = tx
+            .query_row("SELECT problem IS NOT NULL, enabled FROM tools WHERE name = ?1", [tool.name()], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        let fresh = match (problem, old) {
-            (None, Some((id, false))) => {
-                tx.execute("UPDATE events SET resolved = 1, read = 1 WHERE key = ?1", [&key])?;
-                set_status(&tx, id, Status::Done, now)?;
-                None
-            }
-            (None, _) => None,
-            (Some((title, text)), Some((id, resolved))) => {
-                tx.execute("UPDATE tasks SET title = ?2 WHERE id = ?1", params![id, title])?;
-                tx.execute("UPDATE events SET text = ?2 WHERE key = ?1", [&key, &text])?;
-                if resolved {
-                    tx.execute(
-                        "UPDATE events SET resolved = 0, read = 0, at = ?2, seen_at = ?2 WHERE key = ?1",
-                        params![key, now],
-                    )?;
-                    set_status(&tx, id, Status::Todo, now)?;
-                }
-                resolved.then_some((id, title, text))
-            }
-            (Some((title, text)), None) => {
-                tx.execute(
-                    "INSERT INTO tasks (title, auto, created_at, updated_at) VALUES (?1, 1, ?2, ?2)",
-                    params![title, now],
-                )?;
-                let id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO events (key, task_id, item, kind, text, url, at, seen_at)
-                     VALUES (?1, ?2, ?1, ?3, ?4, '', ?5, ?5)",
-                    params![key, id, Kind::SignIn.as_str(), text, now],
-                )?;
-                Some((id, title, text))
-            }
-        };
+        if access == Access::Unknown && old.is_some() {
+            return Ok(None);
+        }
+        let (had_problem, enabled) = old.unwrap_or_default();
+        let found = matches!(access, Access::Ok | Access::SignedOut | Access::Failing);
+        let enabled = enabled.or(found.then_some(true));
+        let problem = problem.filter(|_| enabled != Some(false));
+        tx.execute(
+            "INSERT INTO tools (name, state, problem, enabled, checked_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (name) DO UPDATE SET state = ?2, problem = ?3, enabled = ?4, checked_at = ?5",
+            params![tool.name(), access.as_str(), problem, enabled, now],
+        )?;
         tx.commit()?;
-        Ok(fresh.map(|(task_id, task_title, text)| Fresh {
-            task_id,
-            task_title,
-            kind: Kind::SignIn,
-            text,
-            url: String::new(),
-        }))
+        Ok(problem.filter(|_| !had_problem))
     }
 
     // --- tasks
@@ -381,9 +385,9 @@ impl Store {
     /// All tasks, those that need the user first.
     pub fn tasks(&self) -> Result<Vec<Task>> {
         let mut q = self.db.prepare(
-            "SELECT t.*, (SELECT max(CASE kind WHEN 'sign_in' THEN 4 WHEN 'mention' THEN 3 WHEN 'build_failed' THEN 2 ELSE 1 END)
+            "SELECT t.*, (SELECT max(CASE kind WHEN 'mention' THEN 3 WHEN 'build_failed' THEN 2 ELSE 1 END)
                           FROM events e WHERE e.task_id = t.id AND resolved = 0
-                          AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested', 'sign_in')) AS rank
+                          AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested')) AS rank
              FROM tasks t ORDER BY coalesce(rank, 0) DESC, due_at IS NULL, due_at, updated_at DESC, id",
         )?;
         Ok(q.query_map([], read_task)?.collect::<Result<_, _>>()?)
@@ -486,7 +490,7 @@ impl Store {
             &format!(
                 "snoozed_until IS NULL AND coalesce(reminded_at, 0) <= {limit} AND ?1 AND id IN (
                    SELECT task_id FROM events WHERE read = 0 AND resolved = 0 AND seen_at <= {limit}
-                   AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested', 'sign_in'))"
+                   AND kind IN ('mention', 'review_requested', 'assigned', 'build_failed', 'changes_requested'))"
             ),
             "reminded_at = ?1",
             now,
@@ -679,25 +683,51 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_task_comes_and_goes() {
+    fn tool_problems_are_news_once() {
         let mut s = Store::in_memory().unwrap();
-        let bad = || Some(("Sign in to GitHub".to_string(), "Signed out".to_string()));
-        assert!(s.set_tool_problem("gh", None, NOW).unwrap().is_none());
+        let bad = || Some("Signed out of GitHub".to_string());
+        assert!(s.tools().unwrap().is_empty());
+        assert!(s.set_tool(Tool::Gh, Access::SignedOut, bad(), NOW).unwrap().is_some());
+        assert!(s.set_tool(Tool::Gh, Access::SignedOut, bad(), NOW).unwrap().is_none());
+        // Being offline changes nothing.
+        s.set_tool(Tool::Gh, Access::Unknown, None, NOW).unwrap();
+        assert_eq!(s.tools().unwrap()[0], ToolState { tool: Tool::Gh, access: Access::SignedOut, problem: bad(), enabled: Some(true) });
+        s.set_tool(Tool::Gh, Access::Ok, None, NOW).unwrap();
+        assert_eq!(s.tools().unwrap()[0].problem, None);
+        assert!(s.set_tool(Tool::Gh, Access::SignedOut, bad(), NOW).unwrap().is_some());
         assert!(s.tasks().unwrap().is_empty());
-        assert!(s.set_tool_problem("gh", bad(), NOW).unwrap().is_some());
-        assert!(s.set_tool_problem("gh", bad(), NOW).unwrap().is_none());
-        assert!(s.tool_has_problem("gh").unwrap());
-        assert_eq!(s.take_reminders(4, NOW + 5 * 3600).unwrap().len(), 1);
-        // Ticked off by hand: stays off until it is fixed and breaks again.
-        s.set_status(1, Status::Done, NOW).unwrap();
-        assert!(s.set_tool_problem("gh", bad(), NOW).unwrap().is_none());
-        assert_eq!(status(&s), Status::Done);
-        s.set_tool_problem("gh", None, NOW).unwrap();
-        assert!(!s.tool_has_problem("gh").unwrap());
-        assert!(s.set_tool_problem("gh", bad(), NOW).unwrap().is_some());
-        assert_eq!((status(&s), s.tasks().unwrap().len()), (Status::Todo, 1));
-        s.set_tool_problem("gh", None, NOW).unwrap();
-        assert_eq!(status(&s), Status::Done);
+    }
+
+    #[test]
+    fn tools_switch_on_when_found_and_stay_off_when_told() {
+        let mut s = Store::in_memory().unwrap();
+        let enabled = |s: &Store| s.tools().unwrap()[0].enabled;
+        s.set_tool(Tool::Twg, Access::Missing, None, NOW).unwrap();
+        assert_eq!(enabled(&s), None);
+        s.set_tool(Tool::Twg, Access::Ok, None, NOW).unwrap();
+        assert_eq!(enabled(&s), Some(true));
+        s.enable_tool(Tool::Twg, false, NOW).unwrap();
+        assert!(s.set_tool(Tool::Twg, Access::SignedOut, Some("x".into()), NOW).unwrap().is_none());
+        assert_eq!((enabled(&s), s.tools().unwrap()[0].problem.clone()), (Some(false), None));
+        assert!(s.tool_is_off(Tool::Twg).unwrap() && !s.tool_is_off(Tool::Gh).unwrap());
+        s.enable_tool(Tool::Twg, true, NOW).unwrap();
+        assert!(s.set_tool(Tool::Twg, Access::SignedOut, Some("x".into()), NOW).unwrap().is_some());
+    }
+
+    #[test]
+    fn upgrade_removes_only_sign_in_tasks() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA_1).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 1;
+             INSERT INTO tasks (id, title, created_at, updated_at) VALUES (1, 'Sign in to GitHub', 0, 0), (2, 'Mine', 0, 0);
+             INSERT INTO events (key, task_id, item, kind, text, url, at, seen_at) VALUES
+               ('tool:gh', 1, '', 'sign_in', '', '', 0, 0), ('m', 2, '', 'mention', '', '', 0, 0);",
+        )
+        .unwrap();
+        let s = Store::setup(db).unwrap();
+        assert_eq!(s.tasks().unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(s.events(2).unwrap().len(), 1);
     }
 
     #[test]

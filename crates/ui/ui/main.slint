@@ -1,4 +1,4 @@
-import { LineEdit, ScrollView, Palette } from "std-widgets.slint";
+import { LineEdit, ScrollView, Switch, Palette, AboutSlint } from "std-widgets.slint";
 
 export struct EventRow { kind: string, text: string, when: string, url: string, tone: int, new: bool }
 export struct LinkRow { name: string, url: string }
@@ -7,6 +7,11 @@ export struct TaskRow {
     badge: int, tone: int, progress: int,
     open: bool, done: bool, started: bool, page: string,
     needs: [EventRow], updates: [EventRow], links: [LinkRow],
+}
+
+export struct ToolRow {
+    name: string, service: string, purpose: string, status: string, problem: string,
+    command: string, fix: string, tone: int, found: bool, enabled: bool,
 }
 
 global Look {
@@ -18,6 +23,7 @@ global Look {
     out property <brush> soft: dark ? #a9b0b7 : #555b61;
     out property <brush> blue: dark ? #7cc0ec : #17608f;
     out property <brush> red: dark ? #ff9d94 : #a8231b;
+    out property <brush> green: dark ? #86d3a2 : #1f6b3f;
     out property <brush> track: dark ? #454b52 : #d9dcdf;
 }
 
@@ -159,6 +165,95 @@ component Task inherits Rectangle {
     }
 }
 
+component ToolCard inherits Rectangle {
+    in property <ToolRow> t;
+    callback fix; callback enable(bool);
+    border-width: 1px; border-color: Look.track; border-radius: 6px; background: Look.raised;
+    VerticalLayout {
+        padding: 16px; spacing: 6px;
+        HorizontalLayout {
+            spacing: 10px;
+            Text { horizontal-stretch: 1; text: root.t.service; font-size: 15px; font-weight: 600; color: Look.ink; vertical-alignment: center; }
+            Text { text: root.t.status; font-size: 13px; font-weight: 600; color: root.t.tone == 0 ? Look.green : root.t.tone == 1 ? Look.red : Look.soft; vertical-alignment: center; }
+            if root.t.found: Switch { checked: root.t.enabled; accessible-label: "Use " + root.t.service; toggled => { root.enable(self.checked); } }
+        }
+        Text { text: root.t.purpose; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+        if root.t.problem != "": Text { text: root.t.problem; font-size: 13px; color: Look.ink; wrap: word-wrap; }
+        if root.t.fix != "": VerticalLayout {
+            padding-top: 6px; spacing: 10px;
+            Rectangle {
+                visible: root.t.command != ""; height: self.visible ? self.preferred-height : 0px;
+                background: Look.ground; border-radius: 4px; clip: true;
+                HorizontalLayout {
+                    padding: 10px;
+                    cmd := TextInput { text: root.t.command; read-only: true; font-family: "monospace"; font-size: 12px; color: Look.ink; wrap: char-wrap; single-line: false; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                Btn { label: root.t.fix; primary: true; clicked => { root.fix(); } }
+                if root.t.command != "": Btn {
+                    property <bool> done;
+                    label: self.done ? "Copied" : "Copy command";
+                    clicked => { cmd.select-all(); cmd.copy(); self.done = true; }
+                }
+            }
+        }
+    }
+}
+
+component IconButton inherits Focusable {
+    in property <string> icon;
+    width: 32px; height: 32px; border-radius: 5px;
+    background: self.hover ? Look.rule : transparent;
+    Path { width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16; stroke: Look.soft; stroke-width: 1.6px; commands: root.icon; }
+}
+
+component GearButton inherits IconButton {
+    in property <int> count;
+    label: "Settings" + (root.count > 0 ? ", " + root.count + " tools need attention" : "");
+    icon: "M8 5.5 A2.5 2.5 0 1 1 7.99 5.5 M8 3.2 A4.8 4.8 0 1 1 7.99 3.2 M8 0.8 V3.2 M8 12.8 V15.2 M0.8 8 H3.2 M12.8 8 H15.2 M2.9 2.9 L4.6 4.6 M11.4 11.4 L13.1 13.1 M2.9 13.1 L4.6 11.4 M11.4 4.6 L13.1 2.9";
+    if root.count > 0: Rectangle {
+        x: 17px; y: -3px; width: 17px; height: 17px; border-radius: 8.5px; background: #a8231b;
+        Text { text: root.count; color: white; font-size: 11px; font-weight: 700; }
+    }
+}
+
+component CloseButton inherits IconButton { label: "Close"; icon: "M3 3 L13 13 M13 3 L3 13"; }
+
+component SwitchCard inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> on;
+    callback changed-to(bool);
+    border-width: 1px; border-color: Look.track; border-radius: 6px; background: Look.raised;
+    HorizontalLayout {
+        padding: 16px; spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 6px;
+            Text { text: root.title; font-size: 15px; font-weight: 600; color: Look.ink; }
+            Text { text: root.text; font-size: 13px; color: Look.soft; wrap: word-wrap; }
+        }
+        Switch { checked: root.on; accessible-label: root.title; toggled => { root.changed-to(self.checked); } }
+    }
+}
+
+component MenuItem inherits Focusable {
+    in property <string> text;
+    in property <int> count;
+    in property <bool> selected;
+    label: root.text; height: 36px; border-radius: 5px;
+    background: root.selected ? Look.rule : self.hover ? Look.track : transparent;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 10px;
+        Text { horizontal-stretch: 1; text: root.text; font-size: 14px; font-weight: root.selected ? 600 : 400; color: Look.ink; vertical-alignment: center; }
+        if root.count > 0: VerticalLayout {
+            alignment: center;
+            Rectangle { width: 18px; height: 18px; border-radius: 9px; background: #a8231b; Text { text: root.count; color: white; font-size: 11px; font-weight: 700; } }
+        }
+    }
+}
+
 export component Main inherits Window {
     in property <string> headline;
     in property <string> footer;
@@ -171,6 +266,27 @@ export component Main inherits Window {
     callback act(int, string);
     callback visit(int, string);
     callback toggle-done;
+    /// The settings page is showing.
+    in-out property <bool> setup;
+    in property <bool> first-run;
+    /// Section of the settings page: 0 is Tools, 1 is General.
+    in-out property <int> section;
+    in property <bool> autostart;
+    callback set-autostart(bool);
+    in property <string> version;
+    in property <bool> can-update;
+    in property <bool> auto-update;
+    in property <string> update-status;
+    callback set-auto-update(bool);
+    callback check-update;
+    in property <[ToolRow]> tools;
+    /// Number of tools that need the user.
+    in property <int> alerts;
+    in property <bool> ready;
+    callback show-setup(bool);
+    callback fix-tool(string);
+    callback enable-tool(string, bool);
+    callback refresh;
     callback dismiss;
 
     title: "Notifier";
@@ -181,7 +297,6 @@ export component Main inherits Window {
     min-width: 360px;
     min-height: 300px;
     background: Look.ground;
-    default-font-family: "Noto Sans";
     forward-focus: keys;
 
     keys := FocusScope {
@@ -189,17 +304,67 @@ export component Main inherits Window {
             if (e.text == Key.Escape) { root.dismiss(); return accept; }
             return reject;
         }
-        VerticalLayout {
+        if root.setup: HorizontalLayout {
+            Rectangle {
+                width: 168px; background: Look.raised;
+                VerticalLayout {
+                    alignment: start; padding: 12px; padding-top: 20px; spacing: 4px;
+                    Text { height: 32px; text: "  Settings"; font-size: 20px; font-weight: 700; color: Look.ink; vertical-alignment: center; }
+                    Rectangle { height: 10px; }
+                    MenuItem { text: "Tools"; count: root.alerts; selected: root.section == 0; clicked => { root.section = 0; } }
+                    MenuItem { text: "General"; selected: root.section == 1; clicked => { root.section = 1; } }
+                }
+            }
+            Rectangle { width: 1px; background: Look.rule; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 20px; padding-bottom: 16px; spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { horizontal-stretch: 1; text: root.section == 1 ? "General" : root.first-run ? "Welcome to Notifier" : "Tools"; font-size: 20px; font-weight: 700; color: Look.ink; vertical-alignment: center; }
+                        if !root.first-run: Btn { label: "Back to tasks"; clicked => { root.show-setup(false); } }
+                        CloseButton { clicked => { root.dismiss(); } }
+                    }
+                    if root.section == 0: Text {
+                        text: root.first-run ? "Set up the command-line tools that Notifier reads from. Those already on this computer are switched on. No passwords are stored, and this page updates by itself."
+                            : "Notifier uses the command-line tools you are signed in to. A tool that is switched off is not checked and never asks for anything.";
+                        font-size: 13px; color: Look.soft; wrap: word-wrap;
+                    }
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: always-off;
+                    VerticalLayout {
+                        alignment: start; padding-left: 20px; padding-right: 20px; padding-bottom: 20px; spacing: 12px;
+                        if root.section == 1: SwitchCard {
+                            title: "Start at login"; text: "Keeps watching in the background and shows the bell.";
+                            on: root.autostart; changed-to(on) => { root.set-autostart(on); }
+                        }
+                        if root.section == 1 && root.can-update: SwitchCard {
+                            title: "Update automatically"; text: "Installs new releases from GitHub, checked once a day.";
+                            on: root.auto-update; changed-to(on) => { root.set-auto-update(on); }
+                        }
+                        if root.section == 1: HorizontalLayout {
+                            padding-top: 4px; spacing: 12px;
+                            Text { horizontal-stretch: 1; text: "Version " + root.version + (root.update-status != "" ? "\n" + root.update-status : ""); font-size: 13px; color: Look.soft; wrap: word-wrap; vertical-alignment: center; }
+                            if root.can-update: VerticalLayout { alignment: center; Btn { label: "Check for updates"; clicked => { root.check-update(); } } }
+                        }
+                        if root.section == 1: HorizontalLayout { padding-top: 12px; alignment: start; AboutSlint { width: 120px; height: 90px; } }
+                        for t in root.section == 0 ? root.tools : []: ToolCard { t: t; fix => { root.fix-tool(t.name); } enable(on) => { root.enable-tool(t.name, on); } }
+                        if root.problem != "": Text { text: root.problem; font-size: 13px; color: Look.red; wrap: word-wrap; }
+                        if root.first-run: HorizontalLayout { alignment: start; Btn { label: root.ready ? "Go to my tasks" : "Skip for now"; primary: root.ready; clicked => { root.show-setup(false); } } }
+                    }
+                }
+            }
+        }
+        if !root.setup: VerticalLayout {
             VerticalLayout {
                 padding: 20px; padding-bottom: 16px; spacing: 14px;
                 HorizontalLayout {
                     Text { horizontal-stretch: 1; text: root.headline; font-size: 20px; font-weight: 700; color: Look.ink; vertical-alignment: center; }
-                    Focusable {
-                        label: "Close"; width: 32px; height: 32px; border-radius: 5px;
-                        background: self.hover ? Look.rule : transparent;
-                        clicked => { root.dismiss(); }
-                        Path { width: 12px; height: 12px; viewbox-width: 12; viewbox-height: 12; stroke: Look.soft; stroke-width: 1.8px; commands: "M1 1 L11 11 M11 1 L1 11"; }
-                    }
+                    GearButton { count: root.alerts; clicked => { root.show-setup(true); } }
+                    CloseButton { clicked => { root.dismiss(); } }
                 }
                 input := LineEdit {
                     height: 44px; font-size: 14px; placeholder-text: "Add a task";

@@ -1,6 +1,8 @@
 use anyhow::Result;
 use notifier_core::model::{Status, StoredEvent};
+use notifier_core::config::Config;
 use notifier_core::store::Store;
+use notifier_core::tools::Tool;
 use notifier_core::view::{self, Tone};
 use notifier_core::{now, when};
 use std::io::{IsTerminal, Write};
@@ -54,7 +56,9 @@ pub fn list(store: &Store, all: bool) -> Result<()> {
         }
         out += &format!("      {}\n", paint(GREY, &second));
     }
-    out = format!("{}\n\n{out}", paint(BOLD, &view::headline(needs)));
+    let problems: String =
+        store.tools()?.into_iter().filter_map(|t| t.problem).map(|p| format!("{}\n", paint(RED, &format!("{p}. See: notifier tools")))).collect();
+    out = format!("{problems}{}\n\n{out}", paint(BOLD, &view::headline(needs)));
     if hidden > 0 {
         out += &format!("\n{hidden} snoozed, shown with --all\n");
     }
@@ -103,6 +107,19 @@ pub fn one(store: &Store, id: i64) -> Result<()> {
         for l in links {
             let name = if l.url == l.reference { "" } else { &l.reference };
             out += &format!("  {name}  {}\n", l.url).replace("    ", "  ");
+        }
+    }
+    print(&out)
+}
+
+pub fn tools(store: &mut Store, config: &Config) -> Result<()> {
+    let mut out = String::new();
+    for tool in Tool::ALL {
+        let (access, _) = tool.check(config.program(tool));
+        store.set_tool(tool, access, tool.problem(access), now())?;
+        out += &format!("{:<20} {:<14} {}\n", tool.service(), if store.tool_is_off(tool)? { "Off" } else { access.label() }, paint(GREY, tool.purpose()));
+        if let Some(command) = tool.command(access).filter(|_| !store.tool_is_off(tool).unwrap_or(false)) {
+            out += &format!("{:<20} Run: {command}\n", "");
         }
     }
     print(&out)

@@ -38,7 +38,7 @@ impl Default for Config {
             reminder_hours: 4,
             team_reviews: false,
             review_max_people: 2,
-            popups: ["mention", "review_requested", "assigned", "build_failed", "sign_in"]
+            popups: ["mention", "review_requested", "assigned", "build_failed"]
                 .map(String::from)
                 .to_vec(),
             toasts: true,
@@ -68,6 +68,14 @@ pub fn data_dir() -> Result<PathBuf> {
 }
 
 impl Config {
+    /// The program to run for a tool.
+    pub fn program(&self, tool: crate::tools::Tool) -> &str {
+        match tool {
+            crate::tools::Tool::Gh => &self.gh,
+            other => other.name(),
+        }
+    }
+
     /// Changes when a setting that decides which tasks exist changes. The number is raised
     /// when the rules in the code change.
     pub fn rules(&self) -> String {

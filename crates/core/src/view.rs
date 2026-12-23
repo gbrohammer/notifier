@@ -14,7 +14,7 @@ pub enum Tone {
 /// Number of new events and how urgent they are. None when nothing is new.
 pub fn badge(events: &[StoredEvent]) -> Option<(usize, Tone)> {
     let new: Vec<Kind> = events.iter().filter(|e| !e.read && !e.resolved).map(|e| e.kind).collect();
-    let tone = if new.iter().any(|k| matches!(k, Kind::BuildFailed | Kind::SignIn)) {
+    let tone = if new.contains(&Kind::BuildFailed) {
         Tone::Broken
     } else if new.iter().any(|k| k.needs_you()) {
         Tone::NeedsYou
@@ -34,7 +34,7 @@ pub fn line(task: &Task, events: &[StoredEvent]) -> Option<String> {
         return Some(format!("Due {}", when::show(due)));
     }
     let open = |e: &&StoredEvent| !e.resolved;
-    [Kind::SignIn, Kind::Mention, Kind::BuildFailed, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
+    [Kind::Mention, Kind::BuildFailed, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
         .into_iter()
         .find_map(|k| events.iter().filter(open).find(|e| e.kind == k))
         .or_else(|| events.iter().find(open))

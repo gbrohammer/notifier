@@ -1,6 +1,7 @@
 //! Shared logic for the notifier daemon, command-line tool and window.
 
 pub mod ai;
+pub mod autostart;
 pub mod config;
 pub mod derive;
 pub mod github;
@@ -9,6 +10,7 @@ pub mod store;
 pub mod sync;
 pub mod tickets;
 pub mod tools;
+pub mod update;
 pub mod view;
 pub mod when;
 
@@ -24,13 +26,13 @@ pub fn open_url(url: &str) -> anyhow::Result<()> {
         "not a web address: {url}"
     );
     let mut cmd = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
+        tools::command("open")
     } else if cfg!(windows) {
-        let mut c = std::process::Command::new("rundll32");
+        let mut c = tools::command("rundll32");
         c.arg("url.dll,FileProtocolHandler");
         c
     } else {
-        std::process::Command::new("xdg-open")
+        tools::command("xdg-open")
     };
     cmd.arg(url)
         .stdin(std::process::Stdio::null())
