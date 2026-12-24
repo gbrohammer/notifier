@@ -205,7 +205,7 @@ impl Incident {
     pub fn event(&self) -> Event {
         let level = if self.urgent { "High urgency" } else { "Low urgency" };
         let (key, kind) = if self.mine { ("open", Kind::Incident) } else { ("follow", Kind::Alert) };
-        Event { key: format!("pd:{}:{key}", self.id), kind, text: format!("{level}, {}", self.service_name), url: self.url.clone(), at: self.at, handled: false }
+        Event { key: format!("pd:{}:{key}", self.id), kind, text: format!("{level}, {}", self.service_name), url: self.url.clone(), at: self.at, handled: false, said: Default::default() }
     }
 }
 

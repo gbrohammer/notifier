@@ -9,7 +9,7 @@ use notifier_core::config::Config;
 use notifier_core::model::{Category, Status};
 use notifier_core::tools::{Access, Tool};
 use notifier_core::store::Store;
-use notifier_core::{autostart, check, done, groups, intake, notes, now, open_url, sync, tickets, tools, view, when};
+use notifier_core::{answered, autostart, check, done, groups, intake, notes, now, open_url, sync, tickets, tools, view, when};
 use std::process::Command;
 
 /// Your tasks, mentions and reviews in one list.
@@ -212,8 +212,8 @@ fn main() -> Result<()> {
         }
         Cmd::Open { id } => {
             store.task(id)?;
-            let link = store.links(id)?.into_iter().find(|l| !l.url.is_empty());
-            open_url(&link.with_context(|| format!("task {id} has no page to open"))?.url)?;
+            let page = view::page(&store.events(id)?, &store.links(id)?);
+            open_url(&page.with_context(|| format!("task {id} has no page to open"))?)?;
             store.mark_read(id)?;
         }
         Cmd::Link { id, target } => {
@@ -251,6 +251,9 @@ fn main() -> Result<()> {
                 if claude && check::enabled(&store)? {
                     check::update(&mut store, &config, true, now())?;
                 }
+            }
+            if claude {
+                answered::update(&store, &config)?;
             }
             println!("{new} new");
             show::list(&store, &Config::load()?, false)?;

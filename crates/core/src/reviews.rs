@@ -60,7 +60,7 @@ mod tests {
 
     #[test]
     fn a_mention_makes_it_personal() {
-        let e = |kind, handled| Event { key: "k".into(), kind, text: String::new(), url: String::new(), at: 1, handled };
+        let e = |kind, handled| Event { key: "k".into(), kind, text: String::new(), url: String::new(), at: 1, handled, said: Default::default() };
         assert!(is_team(&[e(Kind::TeamReview, false)]));
         assert!(is_team(&[e(Kind::TeamReview, false), e(Kind::Mention, true)]));
         assert!(!is_team(&[e(Kind::TeamReview, false), e(Kind::Mention, false)]));

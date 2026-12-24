@@ -10,7 +10,7 @@ mod tray_native;
 mod window;
 
 use anyhow::{Context, Result};
-use notifier_core::{ai, autostart, check, done, groups, intake, notes, update};
+use notifier_core::{ai, answered, autostart, check, done, groups, intake, notes, update};
 use notifier_core::config::{self, Config};
 use notifier_core::model::{Fresh, Kind};
 use notifier_core::store::Store;
@@ -200,6 +200,14 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
                     };
                     others[0].update(&mut store, &config, state, &format!("{e:#}"));
                 }
+            }
+            store.set_activity("", now)?;
+        }
+        // For mentions of every service.
+        if due && claude && !store.unread_replies()?.is_empty() {
+            store.set_activity("Claude is reading new comments", now)?;
+            if let Err(e) = answered::update(&store, &config) {
+                eprintln!("reading comments: {e:#}");
             }
             store.set_activity("", now)?;
         }

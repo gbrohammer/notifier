@@ -2,9 +2,9 @@
 //! own notifications, and the status of a ticket when the user asks for that.
 
 use crate::boards::{Move, Sprint, Status, Workflow};
-use crate::derive::excerpt;
+use crate::derive::{excerpt, whole};
 use crate::github::Item;
-use crate::model::{Event, Kind};
+use crate::model::{Event, Kind, Reply, Said};
 use crate::store::Store;
 use crate::{tools, web};
 use anyhow::{Context, Result, bail};
@@ -376,6 +376,12 @@ fn ticket(i: &Value) -> Option<Ticket> {
 
 fn mentions_in(comments: &[Value], t: &Ticket, me: &str, now: i64) -> Vec<Event> {
     let by = |c: &Value| text(&c["author"]["accountId"]);
+    let in_full = |c: &Value, most| {
+        let mut said = String::new();
+        plain(&c["body"], &mut said);
+        whole(&said, most)
+    };
+    let who = |c: &Value| text(&c["author"]["displayName"]);
     let my_last = comments.iter().filter(|c| by(c) == me).map(|c| seconds(&c["created"])).max().unwrap_or(0);
     comments
         .iter()
@@ -384,15 +390,16 @@ fn mentions_in(comments: &[Value], t: &Ticket, me: &str, now: i64) -> Vec<Event>
             let at = seconds(&c["created"]);
             (at >= now - DAYS * 86400).then(|| {
                 let id = text(&c["id"]);
-                let mut said = String::new();
-                plain(&c["body"], &mut said);
+                let said = in_full(c, 2000);
+                let replies = comments.iter().map(|r| Reply { who: who(r), at: seconds(&r["created"]), text: in_full(r, 1000) });
                 Event {
                     key: format!("mention:jira:{id}"),
                     kind: Kind::Mention,
-                    text: format!("{}: “{}”", text(&c["author"]["displayName"]), excerpt(&said)),
+                    text: format!("{}: “{}”", who(c), excerpt(&said.split_whitespace().collect::<Vec<_>>().join(" "))),
                     url: format!("{}?focusedCommentId={id}", t.url),
                     at,
                     handled: my_last > at,
+                    said: Said { lead: who(c), text: said, you: called(&c["body"], me).unwrap_or_default(), ..Said::default() }.since(at, replies),
                 }
             })
         })
@@ -409,18 +416,28 @@ fn names(doc: &Value, me: &str) -> bool {
     doc["type"] == "mention" && doc["attrs"]["id"] == me || items(&doc["content"]).any(|n| names(n, me))
 }
 
+/// The name that a comment uses for this account.
+fn called(doc: &Value, me: &str) -> Option<String> {
+    if doc["type"] == "mention" && doc["attrs"]["id"] == me {
+        return Some(text(&doc["attrs"]["text"]));
+    }
+    items(&doc["content"]).find_map(|n| called(n, me))
+}
+
 fn plain(doc: &Value, out: &mut String) {
     match doc["type"].as_str() {
         Some("text") => *out += doc["text"].as_str().unwrap_or_default(),
         Some("mention" | "emoji") => *out += doc["attrs"]["text"].as_str().unwrap_or_default(),
-        Some("hardBreak") => out.push(' '),
+        Some("hardBreak") => out.push('\n'),
+        Some("inlineCard") => *out += doc["attrs"]["url"].as_str().unwrap_or_default(),
+        Some("listItem") => *out += "- ",
         // Someone else's words.
         Some("blockquote") => return,
         _ => {}
     }
     items(&doc["content"]).for_each(|n| plain(n, out));
-    if matches!(doc["type"].as_str(), Some("paragraph" | "heading")) {
-        out.push(' ');
+    if matches!(doc["type"].as_str(), Some("paragraph" | "heading" | "codeBlock")) {
+        out.push('\n');
     }
 }
 
@@ -433,7 +450,8 @@ fn confluence_mention(r: &Value, now: i64) -> Option<(Item, Event)> {
     let title = text(&r["title"]);
     let title = title.strip_prefix("Re: ").unwrap_or(&title).to_string();
     let comment = r["content"]["type"] == "comment";
-    let said = excerpt(&text(&r["excerpt"]).split_whitespace().collect::<Vec<_>>().join(" "));
+    let all = text(&r["excerpt"]).split_whitespace().collect::<Vec<_>>().join(" ");
+    let said = excerpt(&all);
     let place = if comment { "a comment on" } else { "the page" };
     let item = Item {
         node_id: format!("confluence:{id}"),
@@ -452,6 +470,7 @@ fn confluence_mention(r: &Value, now: i64) -> Option<(Item, Event)> {
         url,
         at: if at > 0 { at } else { now },
         handled: false,
+        said: Said { lead: format!("Mentioned in {place} “{title}”"), text: whole(&all, 2000), ..Said::default() },
     };
     Some((item, event))
 }

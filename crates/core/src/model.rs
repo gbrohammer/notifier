@@ -226,6 +226,47 @@ pub struct Event {
     pub at: i64,
     /// The user has already dealt with it, for example by replying.
     pub handled: bool,
+    pub said: Said,
+}
+
+/// A comment in full, and what others wrote after it. Empty for events that are no comment.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Said {
+    /// Who wrote it, and where if that is not clear.
+    pub lead: String,
+    pub text: String,
+    /// How it calls the user, for a mention.
+    pub you: String,
+    /// The first ones after it, the oldest first.
+    pub replies: Vec<Reply>,
+    /// How many there are, with those that are left out.
+    pub total: usize,
+    pub last_by: String,
+    pub last_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Reply {
+    pub who: String,
+    pub at: i64,
+    pub text: String,
+}
+
+impl Said {
+    pub const REPLIES: usize = 5;
+
+    /// Add what was written after a moment.
+    pub fn since(mut self, at: i64, all: impl Iterator<Item = Reply>) -> Said {
+        let mut later: Vec<Reply> = all.filter(|r| r.at > at && !r.text.is_empty()).collect();
+        later.sort_by_key(|r| r.at);
+        if let Some(last) = later.last() {
+            (self.last_by, self.last_at, self.total) = (last.who.clone(), last.at, later.len());
+        }
+        later.truncate(Said::REPLIES);
+        self.replies = later;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -274,12 +315,22 @@ pub struct TicketState {
 
 #[derive(Debug, Clone)]
 pub struct StoredEvent {
+    pub id: i64,
     pub kind: Kind,
     pub text: String,
     pub url: String,
     pub at: i64,
     pub read: bool,
     pub resolved: bool,
+    pub said: Said,
+    /// Someone else answered, so it no longer waits for the user.
+    pub answered: bool,
+}
+
+impl StoredEvent {
+    pub fn waits(&self) -> bool {
+        !self.resolved && !self.answered && self.kind.needs_you()
+    }
 }
 
 #[derive(Debug, Clone)]

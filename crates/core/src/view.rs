@@ -1,6 +1,6 @@
 //! What the command-line tool and the window show about a task.
 
-use crate::model::{Category, Kind, Status, StoredEvent, Task, TicketState};
+use crate::model::{Category, Kind, Link, Status, StoredEvent, Task, TicketState};
 use crate::when;
 
 /// Colour of the badge: the most urgent thing among the new events.
@@ -25,7 +25,7 @@ pub fn badge(events: &[StoredEvent]) -> Option<(usize, Tone)> {
 }
 
 pub fn needs_you(task: &Task, events: &[StoredEvent]) -> bool {
-    task.status != Status::Done && events.iter().any(|e| !e.resolved && e.kind.needs_you())
+    task.status != Status::Done && events.iter().any(StoredEvent::waits)
 }
 
 /// The user's choice, or else what the task asks for next.
@@ -143,6 +143,25 @@ pub fn away_line(task: &Task, events: &[StoredEvent]) -> String {
     }
 }
 
+/// The page to open for a task: the newest comment that waits for the user, or else its own page.
+pub fn page(events: &[StoredEvent], links: &[Link]) -> Option<String> {
+    let comment = |e: &&StoredEvent| !e.resolved && matches!(e.kind, Kind::Mention | Kind::ChangesRequested) && !e.url.is_empty();
+    let own = || links.iter().map(|l| &l.url).find(|u| !u.is_empty());
+    events.iter().filter(comment).max_by_key(|e| e.at).map(|e| &e.url).or_else(own).cloned()
+}
+
+/// What was written after a comment, in one line.
+pub fn since(e: &StoredEvent, now: i64) -> String {
+    let said = &e.said;
+    let done = if e.answered && !e.resolved { ". Looks answered." } else { "" };
+    let ago = when::ago(said.last_at, now);
+    match said.total {
+        0 => String::new(),
+        1 => format!("1 comment since, by {}, {ago}{done}", said.last_by),
+        n => format!("{n} comments since, last by {}, {ago}{done}", said.last_by),
+    }
+}
+
 /// Repeats of the same thing, shown as one row.
 pub struct Row<'a> {
     pub event: &'a StoredEvent,
@@ -156,7 +175,7 @@ pub fn rows(events: &[StoredEvent]) -> (Vec<Row<'_>>, Vec<Row<'_>>) {
     let mut updates: Vec<Row> = vec![];
     // These have a place of their own.
     for e in events.iter().filter(|e| !matches!(e.kind, Kind::Question | Kind::Outdated)) {
-        let group = if e.kind.needs_you() && !e.resolved { &mut needs } else { &mut updates };
+        let group = if e.waits() { &mut needs } else { &mut updates };
         let same = |r: &&mut Row| r.event.kind == e.kind && r.event.text == e.text && r.event.resolved == e.resolved;
         match group.iter_mut().find(same) {
             Some(r) => {
@@ -192,7 +211,7 @@ mod tests {
 
     #[test]
     fn category_follows_a_pull_request() {
-        let e = |kind, resolved| StoredEvent { kind, text: String::new(), url: String::new(), at: 0, read: true, resolved };
+        let e = |kind, resolved| StoredEvent { id: 0, kind, text: String::new(), url: String::new(), at: 0, read: true, resolved, said: Default::default(), answered: false };
         let mut t = Task { status: Status::InProgress, mine: true, ..Task::default() };
         assert_eq!(category(&t, &[]), Category::Coding);
         assert_eq!(category(&t, &[e(Kind::BuildFailed, false)]), Category::Fix);
@@ -232,8 +251,27 @@ mod tests {
         assert_eq!(away_line(&noted, &[]), "Ann merged it.");
     }
 
+    #[test]
+    fn opens_the_comment_that_waits_for_the_user() {
+        let e = |kind, at, resolved| StoredEvent { at, url: format!("https://x/{at}"), ..event(kind, "t", true, resolved) };
+        let links = [Link { kind: "ticket".into(), reference: "AB-1".into(), url: "https://x/ticket".into() }];
+        let all = [e(Kind::BuildFailed, 9, false), e(Kind::Mention, 7, true), e(Kind::Mention, 5, false), e(Kind::Mention, 3, false)];
+        assert_eq!(page(&all, &links).unwrap(), "https://x/5");
+        assert_eq!(page(&all[..2], &links).unwrap(), "https://x/ticket");
+        assert_eq!(page(&[], &[]), None);
+    }
+
+    #[test]
+    fn an_answered_mention_no_longer_needs_the_user() {
+        let open = event(Kind::Mention, "t", true, false);
+        let answered = StoredEvent { answered: true, ..open.clone() };
+        assert!(needs_you(&Task::default(), &[open]) && !needs_you(&Task::default(), std::slice::from_ref(&answered)));
+        let all = [answered];
+        assert_eq!((rows(&all).0.len(), rows(&all).1.len()), (0, 1));
+    }
+
     fn event(kind: Kind, text: &str, read: bool, resolved: bool) -> StoredEvent {
-        StoredEvent { kind, text: text.into(), url: String::new(), at: 0, read, resolved }
+        StoredEvent { id: 0, kind, text: text.into(), url: String::new(), at: 0, read, resolved, said: Default::default(), answered: false }
     }
 
     #[test]

@@ -1,6 +1,12 @@
 import { ListView, LineEdit, TextEdit, ScrollView, Switch, Palette, AboutSlint } from "std-widgets.slint";
 
-export struct EventRow { kind: string, text: string, when: string, url: string, tone: int, new: bool }
+export struct ReplyRow { who: string, text: string, when: string }
+export struct EventRow {
+    id: int,
+    /// A comment that can be read here, and what came after it.
+    folds: bool, open: bool, full: string, since: string, replies: [ReplyRow], more: string, place: string,
+    kind: string, text: string, when: string, url: string, tone: int, new: bool,
+}
 export struct LinkRow { name: string, url: string }
 export struct StageRow { name: string, stage: int, sure: bool }
 export struct BoardRow { project: string, name: string, sprint: string, statuses: [StageRow] }
@@ -9,6 +15,8 @@ export struct TaskRow {
     id: int, title: string, line: string, status: string, category: int,
     badge: int, tone: int, progress: int,
     open: bool, done: bool, started: bool, page: string,
+    /// What Open leads to: the comment that waits for the user, or else the page.
+    target: string,
     needs: [EventRow], updates: [EventRow], links: [LinkRow],
     /// A group of tasks: its id is negative, and its tasks follow it while it is open.
     group: bool,
@@ -148,15 +156,49 @@ component CategoryButton inherits Focusable {
     menu := Menu { x: 0; y: root.height + 2px; choices: root.choices; picked(i) => { root.picked(i); } }
 }
 
-component Event inherits Focusable {
+component Event inherits VerticalLayout {
     in property <EventRow> data;
-    label: data.kind + ": " + data.text;
-    background: self.hover && data.url != "" ? Look.rule : transparent;
+    callback visit; callback unfold;
+    head := Focusable {
+        label: data.kind + ": " + data.text + (data.since != "" ? ". " + data.since : "") + (data.folds && !data.open ? ". Show all" : "");
+        background: self.hover && (data.folds || data.url != "") ? Look.rule : transparent;
+        clicked => { if (root.data.folds) { root.unfold(); } else { root.visit(); } }
     HorizontalLayout {
         spacing: 10px; padding-top: 7px; padding-bottom: 7px;
         Text { width: 66px; text: root.data.kind; font-size: 13px; font-weight: 600; color: root.data.tone == 1 ? Look.red : root.data.tone == 2 ? Look.blue : Look.soft; }
-        Text { horizontal-stretch: 1; text: root.data.text; font-size: 13px; font-weight: root.data.new ? 600 : 400; color: Look.ink; wrap: word-wrap; min-width: 0px; }
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 3px;
+            Text { text: root.data.text; font-size: 13px; font-weight: root.data.new || root.data.open ? 600 : 400; color: Look.ink; wrap: word-wrap; min-width: 0px; }
+            if root.data.since != "" && !root.data.open: Text { text: root.data.since; font-size: 13px; color: Look.blue; wrap: word-wrap; min-width: 0px; }
+        }
         Text { text: root.data.when; font-size: 13px; color: Look.soft; }
+    }
+    }
+    if root.data.open: VerticalLayout {
+        padding-left: 76px; padding-bottom: 10px; spacing: 10px;
+        Text { text: root.data.full; font-size: 13px; color: Look.ink; wrap: word-wrap; min-width: 0px; }
+        if root.data.replies.length > 0: Text { text: root.data.since; font-size: 13px; color: Look.blue; wrap: word-wrap; min-width: 0px; }
+        for r in root.data.replies: HorizontalLayout {
+            spacing: 10px;
+            Rectangle { width: 2px; background: Look.track; }
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 2px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { horizontal-stretch: 1; text: r.who; font-size: 13px; font-weight: 600; color: Look.ink; overflow: elide; min-width: 0px; }
+                    Text { text: r.when; font-size: 13px; color: Look.soft; }
+                }
+                Text { text: r.text; font-size: 13px; color: Look.ink; wrap: word-wrap; min-width: 0px; }
+            }
+        }
+        if root.data.more != "": Text { text: root.data.more; font-size: 13px; color: Look.soft; }
+        if root.data.url != "": HorizontalLayout {
+            alignment: start;
+            Focusable {
+                label: root.data.place; clicked => { root.visit(); }
+                HorizontalLayout { padding-top: 4px; padding-bottom: 4px; Text { text: root.data.place; font-size: 13px; color: Look.blue; } }
+            }
+        }
     }
 }
 
@@ -222,7 +264,7 @@ component Task inherits Rectangle {
     /// Text being written, kept outside the row so that an update does not lose it.
     in-out property <string> draft;
     callback tell;
-    callback toggle; callback act(string); callback visit(string);
+    callback toggle; callback act(string); callback visit(string); callback unfold(int);
     background: t.open && !t.group ? Look.raised : head.hover ? Look.raised : transparent;
     inner := VerticalLayout {
         Rectangle { height: 1px; background: Look.rule; }
@@ -302,11 +344,11 @@ component Task inherits Rectangle {
             }
             if root.t.needs.length > 0: VerticalLayout {
                 Heading { text: "Needs you"; }
-                for e in root.t.needs: Event { data: e; clicked => { root.visit(e.url); } }
+                for e in root.t.needs: Event { data: e; visit => { root.visit(e.url); } unfold => { root.unfold(e.id); } }
             }
             if root.t.updates.length > 0: VerticalLayout {
                 Heading { text: "Updates"; }
-                for e in root.t.updates: Event { data: e; clicked => { root.visit(e.url); } }
+                for e in root.t.updates: Event { data: e; visit => { root.visit(e.url); } unfold => { root.unfold(e.id); } }
             }
             if root.t.links.length > 0: VerticalLayout {
                 spacing: 2px;
@@ -319,7 +361,7 @@ component Task inherits Rectangle {
             }
             HorizontalLayout {
                 spacing: 8px; alignment: start;
-                if root.t.page != "": Btn { label: "Open"; primary: true; clicked => { root.visit(root.t.page); } }
+                if root.t.target != "": Btn { label: "Open"; primary: true; clicked => { root.visit(root.t.target); } }
                 if !root.t.done && !root.t.started: Btn { label: "Start"; clicked => { root.act("start"); } }
                 if !root.t.done: SnoozeButton { choices: root.snooze-choices; picked(i) => { root.snooze(i); } }
                 if !root.t.done: Btn { label: "Done"; clicked => { root.act("done"); } }
@@ -610,6 +652,7 @@ export component Main inherits Window {
     callback categorise(int, int);
     callback act(int, string);
     callback visit(int, string);
+    callback unfold(int);
     callback toggle-done;
     /// The settings page is showing.
     in-out property <bool> setup;
@@ -947,6 +990,7 @@ export component Main inherits Window {
                         toggle => { root.draft = ""; root.toggle(t.id); }
                         act(what) => { root.act(t.id, what); }
                         visit(url) => { root.visit(t.id, url); }
+                        unfold(event) => { root.unfold(event); }
                     }
                 }
             }

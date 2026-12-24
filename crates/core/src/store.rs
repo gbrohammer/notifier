@@ -1,3 +1,4 @@
+use crate::answered::Mention;
 use crate::derive::excerpt;
 use crate::github::Item;
 use crate::model::*;
@@ -130,6 +131,13 @@ ALTER TABLE tasks ADD COLUMN standing TEXT;
 
 /// Tasks that the user finished before their notifications were handled. What they knew then is
 /// at least what the check before that had found.
+/// The comment in full and what came after it, as JSON.
+const SCHEMA_8: &str = "
+ALTER TABLE events ADD COLUMN said TEXT;
+ALTER TABLE events ADD COLUMN answered INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE events ADD COLUMN answered_for TEXT;
+";
+
 const SCHEMA_7: &str = "
 INSERT OR IGNORE INTO sync_state
 SELECT 'ticked:' || id, max(
@@ -224,7 +232,7 @@ impl Store {
         db.pragma_update(None, "cache_size", -512)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 7, "the database was made by a newer version of notifier");
+        ensure!(version <= 8, "the database was made by a newer version of notifier");
         if version < 1 {
             tx.execute_batch(SCHEMA_1)?;
         }
@@ -245,7 +253,10 @@ impl Store {
         }
         if version < 7 {
             tx.execute_batch(SCHEMA_7)?;
-            tx.pragma_update(None, "user_version", 7)?;
+        }
+        if version < 8 {
+            tx.execute_batch(SCHEMA_8)?;
+            tx.pragma_update(None, "user_version", 8)?;
         }
         tx.commit()?;
         Ok(Store { db })
@@ -402,6 +413,10 @@ impl Store {
                 }
                 _ => false,
             };
+            if !e.said.text.is_empty() {
+                let said = serde_json::to_string(&e.said)?;
+                tx.execute("UPDATE events SET said = ?2 WHERE key = ?1 AND said IS NOT ?2", [&e.key, &said])?;
+            }
             if is_new {
                 fresh.push(news(e.kind, &e.text, &e.url));
             }
@@ -558,7 +573,7 @@ impl Store {
     pub fn tasks(&self) -> Result<Vec<Task>> {
         let mut q = self.db.prepare(
             "SELECT t.*, (SELECT max(CASE kind WHEN 'question' THEN 3 WHEN 'mention' THEN 3 WHEN 'build_failed' THEN 2 ELSE 1 END)
-                          FROM events e WHERE e.task_id = t.id AND resolved = 0
+                          FROM events e WHERE e.task_id = t.id AND resolved = 0 AND answered = 0
                           AND kind IN ('question', 'mention', 'review_requested', 'assigned', 'build_failed', 'blocked', 'changes_requested')) AS rank
              FROM tasks t ORDER BY coalesce(rank, 0) DESC, due_at IS NULL, due_at, created_at DESC, id",
         )?;
@@ -592,7 +607,7 @@ impl Store {
     /// Events of a task, newest first.
     pub fn events(&self, task_id: i64) -> Result<Vec<StoredEvent>> {
         let mut q = self.db.prepare(
-            "SELECT kind, text, url, at, read, resolved FROM events WHERE task_id = ?1 ORDER BY at DESC, id DESC",
+            "SELECT kind, text, url, at, read, resolved, id, said, answered FROM events WHERE task_id = ?1 ORDER BY at DESC, id DESC",
         )?;
         let rows = q.query_map([task_id], |r| {
             Ok(StoredEvent {
@@ -602,9 +617,39 @@ impl Store {
                 at: r.get(3)?,
                 read: r.get(4)?,
                 resolved: r.get(5)?,
+                id: r.get(6)?,
+                said: r.get::<_, Option<String>>(7)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                answered: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Open mentions with comments after them that were not judged yet.
+    pub fn unread_replies(&self) -> Result<Vec<Mention>> {
+        let mut q = self.db.prepare(
+            "SELECT e.id, e.said, e.answered_for FROM events e JOIN tasks t ON t.id = e.task_id
+             WHERE e.kind = 'mention' AND e.resolved = 0 AND e.said IS NOT NULL AND t.status <> 'done' ORDER BY e.at DESC",
+        )?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?;
+        let mut out = vec![];
+        for row in rows {
+            let (event, said, known) = row?;
+            let said: Said = serde_json::from_str(&said).unwrap_or_default();
+            if said.total > 0 && known.as_deref() != Some(&Mention::print(&said)) {
+                out.push(Mention { event, said });
+            }
+        }
+        Ok(out)
+    }
+
+    /// An answered mention loses its badge. It gets it back when a later comment needs the user.
+    pub fn set_answered(&self, event: i64, answered: bool, print: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE events SET read = CASE WHEN ?2 THEN 1 WHEN answered THEN 0 ELSE read END, answered = ?2, answered_for = ?3 WHERE id = ?1",
+            params![event, answered, print],
+        )?;
+        Ok(())
     }
 
     pub fn links(&self, task_id: i64) -> Result<Vec<Link>> {
@@ -1280,7 +1325,7 @@ mod tests {
     }
 
     fn event(key: &str, kind: Kind) -> Event {
-        Event { key: key.into(), kind, text: "t".into(), url: "https://x".into(), at: NOW, handled: false }
+        Event { key: key.into(), kind, text: "t".into(), url: "https://x".into(), at: NOW, handled: false, said: Default::default() }
     }
 
     fn status(s: &Store) -> Status {
@@ -1443,6 +1488,30 @@ mod tests {
         assert_eq!(s.tools().unwrap()[0].problem, None);
         assert!(s.set_tool(Tool::Gh, Access::SignedOut, bad(), NOW).unwrap().is_some());
         assert!(s.tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_mention_that_others_answered_loses_its_badge() {
+        use crate::model::Reply;
+        let mut s = Store::in_memory().unwrap();
+        let reply = |at| Reply { who: "Sam".into(), at, text: "Yes".into() };
+        let said = |n: i64| Said { lead: "Ann".into(), text: "@me is it done?".into(), ..Said::default() }.since(0, (1..=n).map(reply));
+        let mention = |n| Event { said: said(n), ..event("m", Kind::Mention) };
+        let unseen = |s: &Store| (s.count_unseen(NOW).unwrap(), s.count_needing_you(NOW).unwrap());
+        s.apply(&item(1), false, &[mention(0)], &[], false, NOW).unwrap();
+        assert!(s.unread_replies().unwrap().is_empty());
+        s.apply(&item(1), false, &[mention(7)], &[], false, NOW).unwrap();
+        let m = s.unread_replies().unwrap().remove(0);
+        assert_eq!((m.said.total, m.said.replies.len(), m.said.last_at), (7, Said::REPLIES, 7));
+        assert_eq!(unseen(&s), (1, 1));
+        s.set_answered(m.event, true, &Mention::print(&m.said)).unwrap();
+        // The task stays, and nothing is asked twice.
+        assert_eq!((unseen(&s), status(&s)), ((0, 0), Status::Todo));
+        assert!(s.unread_replies().unwrap().is_empty());
+        s.apply(&item(1), false, &[mention(8)], &[], false, NOW).unwrap();
+        let m = s.unread_replies().unwrap().remove(0);
+        s.set_answered(m.event, false, &Mention::print(&m.said)).unwrap();
+        assert_eq!(unseen(&s), (1, 1));
     }
 
     #[test]
@@ -1861,6 +1930,7 @@ mod tests {
         s.db.execute("UPDATE events SET task_id = 4", []).unwrap();
         // Already waiting, with a time of its own.
         s.set_state("ticked:5", "7").unwrap();
+        s.db.execute_batch("ALTER TABLE events DROP COLUMN said; ALTER TABLE events DROP COLUMN answered; ALTER TABLE events DROP COLUMN answered_for;").unwrap();
         s.db.pragma_update(None, "user_version", 6).unwrap();
         let s = Store::setup(s.db).unwrap();
         assert_eq!(s.ticked_off().unwrap(), [1, 4, 5]);

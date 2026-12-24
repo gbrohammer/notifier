@@ -2,6 +2,13 @@
 
 Each version needs a section here. The pipeline shows it on the GitHub release, and the app links to it after an update.
 
+## 0.1.7
+
+- Click a comment to read all of it here, without opening the browser.
+- A mention shows how many comments came after it and who wrote last. Unfold it to read them.
+- When someone else already answered, Claude removes the badge of the mention. The task stays in the list, and the badge returns when a later comment needs you.
+- Open leads to the comment that waits for you, not to the top of the ticket or pull request.
+
 ## 0.1.6
 
 - Filter tasks by status, such as in progress.

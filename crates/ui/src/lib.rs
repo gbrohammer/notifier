@@ -46,6 +46,8 @@ struct State {
     store: Store,
     open: Option<i64>,
     open_groups: HashSet<i64>,
+    /// Comments that are shown in full.
+    unfolded: HashSet<i64>,
     /// Show done and snoozed tasks, not the open ones.
     away: bool,
     find: Find,
@@ -175,7 +177,7 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     // A popup can be about a task that just ended.
     let away = open.and_then(|id| store.task(id).ok()).is_some_and(|t| view::section(&t, now()).is_some());
-    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, find, rows: Rc::default(), prints: vec![], ask: None, asked: None }));
+    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), unfolded: HashSet::new(), away, find, rows: Rc::default(), prints: vec![], ask: None, asked: None }));
     ui.set_tasks(ModelRc::from(state.borrow().rows.clone()));
     ui.set_setup(setup);
     ui.set_first_run(first_run && page.is_none());
@@ -351,6 +353,16 @@ pub fn run(args: &[String]) -> Result<()> {
                     s.store.snooze(id.into(), *until)?;
                 }
                 s.open = None;
+            }
+            Ok(())
+        })
+    });
+    let r = run.clone();
+    ui.on_unfold(move |event| {
+        r(&|s| {
+            let event = i64::from(event);
+            if !s.unfolded.remove(&event) {
+                s.unfolded.insert(event);
             }
             Ok(())
         })
@@ -1091,9 +1103,10 @@ fn rows(s: &State) -> Result<List> {
             open,
             done: is_done,
             started: t.status == Status::InProgress,
+            target: view::page(&events, &links).unwrap_or_default().into(),
             page: links.iter().map(|l| l.url.as_str()).find(|u| !u.is_empty()).unwrap_or_default().into(),
-            needs: model(first.iter().map(|r| event_row(r, now)).collect()),
-            updates: model(rest.iter().map(|r| event_row(r, now)).collect()),
+            needs: model(first.iter().map(|r| event_row(r, &s.unfolded, now)).collect()),
+            updates: model(rest.iter().map(|r| event_row(r, &s.unfolded, now)).collect()),
             group: false,
             child: false,
             fresh: false,
@@ -1206,18 +1219,37 @@ fn tone_number(t: Tone) -> i32 {
     }
 }
 
-fn event_row(r: &view::Row, now: i64) -> EventRow {
+fn event_row(r: &view::Row, unfolded: &HashSet<i64>, now: i64) -> EventRow {
     let e = r.event;
     let tone = match e.kind {
-        _ if e.resolved => 3,
+        _ if e.resolved || e.answered => 3,
         Kind::BuildFailed => 1,
         k if k.needs_you() => 2,
         _ => 3,
     };
     let times = if r.times > 1 { format!(" ({} times)", r.times) } else { String::new() };
+    let (said, open) = (&e.said, unfolded.contains(&e.id));
+    let place = match e.url.as_str() {
+        u if u.starts_with("https://github.com/") => "Open in GitHub",
+        u if u.contains("/wiki/") => "Open in Confluence",
+        u if u.contains("/browse/") => "Open in Jira",
+        _ => "Open in the browser",
+    };
+    let later = said.replies.iter().map(|r| ReplyRow { who: r.who.as_str().into(), text: r.text.as_str().into(), when: when::ago(r.at, now).into() });
     EventRow {
+        id: e.id as i32,
+        folds: !said.text.is_empty(),
+        open,
+        full: if open { said.text.as_str().into() } else { "".into() },
+        since: view::since(e, now).into(),
+        replies: model(if open { later.collect() } else { vec![] }),
+        more: match said.total.saturating_sub(said.replies.len()) {
+            n if open && n > 0 => format!("and {n} more").into(),
+            _ => "".into(),
+        },
+        place: place.into(),
         kind: e.kind.label().into(),
-        text: format!("{}{times}", e.text).into(),
+        text: if open { said.lead.clone() } else { format!("{}{times}", e.text) }.into(),
         when: when::ago(e.at, now).into(),
         url: e.url.as_str().into(),
         tone,

@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::github::{Comment, Item};
-use crate::model::{Event, Kind};
+use crate::model::{Event, Kind, Reply, Said};
 
 /// Older mentions are not worth raising when an item is first seen.
 pub const MENTION_DAYS: i64 = 14;
@@ -16,7 +16,7 @@ pub fn events(item: &Item, me: &str, config: &Config, now: i64) -> Vec<Event> {
     let mine = item.is_pr && is_me(&item.author);
     let mut out: Vec<Event> = vec![];
     let mut add = |key: String, kind, text: String, url: &str, at, handled| {
-        out.push(Event { key, kind, text, url: url.to_string(), at, handled })
+        out.push(Event { key, kind, text, url: url.to_string(), at, handled, said: Said::default() })
     };
 
     if item.open {
@@ -66,6 +66,8 @@ pub fn events(item: &Item, me: &str, config: &Config, now: i64) -> Vec<Event> {
     let all = std::iter::once((&description, "DESCRIPTION"))
         .chain(item.comments.iter().map(|c| (c, "")))
         .chain(review_bodies);
+    let written = || item.comments.iter().chain(item.reviews.iter().filter(|r| r.state != "PENDING").map(|r| &r.comment)).filter(|c| !is_bot(c));
+    let mut in_full: Vec<(String, Said)> = vec![];
     for (c, state) in all {
         if is_me(&c.author) || c.at == 0 {
             continue;
@@ -74,11 +76,21 @@ pub fn events(item: &Item, me: &str, config: &Config, now: i64) -> Vec<Event> {
         let bot = is_bot(c);
         if !bot && c.at >= recent && mentions(&c.body, me) {
             let said = excerpt(&c.body);
+            let replies = written().map(|r| Reply { who: name(&r.author).into(), at: r.at, text: whole(&r.body, 1000) });
+            in_full.push((format!("mention:{}", c.id), Said { lead: who.into(), text: whole(&c.body, 2000), you: format!("@{me}"), ..Said::default() }.since(c.at, replies)));
             add(format!("mention:{}", c.id), Kind::Mention, format!("{who}: “{said}”"), &c.url, c.at, my_last > c.at);
             continue;
         }
         if !mine || state == "DESCRIPTION" {
             continue;
+        }
+        let lead = match state {
+            "APPROVED" => format!("{who} approved {place}"),
+            "CHANGES_REQUESTED" => format!("{who} asked for changes on {place}"),
+            _ => who.into(),
+        };
+        if !c.body.trim().is_empty() {
+            in_full.push((format!("event:{}", c.id), Said { lead, text: whole(&c.body, 2000), ..Said::default() }));
         }
         match state {
             "APPROVED" => add(format!("event:{}", c.id), Kind::Approved, format!("{who} approved {place}"), &c.url, c.at, false),
@@ -86,6 +98,11 @@ pub fn events(item: &Item, me: &str, config: &Config, now: i64) -> Vec<Event> {
             _ if c.body.trim().is_empty() => {}
             _ if bot => add(format!("event:{}", c.id), Kind::BotComment, format!("{who} commented on {place}"), &c.url, c.at, false),
             _ => add(format!("event:{}", c.id), Kind::Comment, format!("{who}: “{}”", excerpt(&c.body)), &c.url, c.at, false),
+        }
+    }
+    for (key, said) in in_full {
+        if let Some(e) = out.iter_mut().find(|e| e.key == key) {
+            e.said = said;
         }
     }
     out
@@ -180,6 +197,29 @@ pub fn mentions(body: &str, login: &str) -> bool {
             })
         })
     })
+}
+
+/// A comment to read in full, without what only a web page shows.
+pub fn whole(body: &str, most: usize) -> String {
+    let mut text = body.replace('\r', "");
+    while let Some(start) = text.find("<!--") {
+        let end = text[start..].find("-->").map_or(text.len(), |e| start + e + 3);
+        text.replace_range(start..end, "");
+    }
+    let mut out = String::new();
+    for line in text.lines().map(str::trim_end) {
+        // One empty line is enough to set paragraphs apart.
+        if line.is_empty() && (out.is_empty() || out.ends_with("\n\n")) {
+            continue;
+        }
+        out.extend(line.chars().filter(|c| !c.is_control()));
+        out.push('\n');
+    }
+    let out = out.trim();
+    if out.chars().count() <= most {
+        return out.into();
+    }
+    format!("{}…", out.chars().take(most - 1).collect::<String>().trim_end())
 }
 
 /// First words of a comment, on one line.
@@ -323,6 +363,8 @@ mod tests {
 
     #[test]
     fn excerpt_is_one_clean_line() {
+        assert_eq!(whole("<!-- a\nb -->Hi\r\n\n\n\n- one\n- two\u{1b}\n", 100), "Hi\n\n- one\n- two");
+        assert_eq!(whole(&"é".repeat(300), 100).chars().count(), 100);
         assert_eq!(excerpt("> quote\n\n hello\u{1b}[31m there"), "hello[31m there");
         assert_eq!(excerpt(&"é".repeat(300)).chars().count(), 100);
     }

@@ -27,7 +27,8 @@ pub fn github(store: &mut Store, config: &Config) -> Result<Outcome> {
     let (me, found) = source.discover(&since.to_string())?;
 
     // After a change of rules, look at everything again.
-    let choices = reviews::rules(place, config);
+    // The number changes when more is kept of each page.
+    let choices = format!("{} 2", reviews::rules(place, config));
     let recheck = store.state("rules")?.as_deref() != Some(&choices);
 
     let mut ids: Vec<String> = vec![];
@@ -217,7 +218,7 @@ pub fn atlassian(store: &mut Store, config: &Config, claude: bool) -> Result<Out
     }
     // Mentions on tickets that are not a task of the user.
     for t in &named {
-        if read.contains(&t.key.as_str()) || store.state(&format!("seen:{}", t.key))?.as_deref() == Some(&t.updated) {
+        if read.contains(&t.key.as_str()) || comments_known(store, t)? {
             continue;
         }
         let mentions = source.mentions(t, &me, now)?;
@@ -238,6 +239,7 @@ pub fn atlassian(store: &mut Store, config: &Config, claude: bool) -> Result<Out
     if first {
         store.set_state("atlassian_first_sync", &now.to_string())?;
     }
+    store.set_state("comments_whole", "1")?;
     store.set_state("atlassian_last_sync", &now.to_string())?;
     Ok(Outcome { first, fresh })
 }
@@ -271,8 +273,15 @@ fn page(t: &Ticket) -> Item {
 
 /// All mentions on a ticket that has a task. Without a change there is nothing to read, but
 /// then nothing is passed on either, which would close no mention.
+/// Nothing changed on the ticket since its comments were read. Those that an older version read
+/// are read once more, because it kept only their first words.
+fn comments_known(store: &Store, t: &crate::atlassian::Ticket) -> Result<bool> {
+    let whole = store.state("comments_whole")?.is_some();
+    Ok(whole && store.state(&format!("seen:{}", t.key))?.as_deref() == Some(&t.updated))
+}
+
 fn new_mentions(store: &Store, t: &Ticket, me: &str, now: i64) -> Result<Vec<crate::model::Event>> {
-    if store.state(&format!("seen:{}", t.key))?.as_deref() == Some(&t.updated) {
+    if comments_known(store, t)? {
         return Ok(vec![]);
     }
     Atlassian.mentions(t, me, now)

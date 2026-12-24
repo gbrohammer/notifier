@@ -58,6 +58,14 @@ The magnifier, or Ctrl+F, unfolds a search field and filters: where a task comes
 type it is, and its status, such as in progress. They work together, and cover snoozed and done tasks too. You can also sort by
 urgency or by age. Esc clears it all.
 
+## Mentions
+
+Click a mention to read the whole comment, and the first five that came after it. Open leads to
+the comment itself. When the later comments already answer what you were asked, Claude takes
+the badge away. The task stays in the list, and the badge returns when a later comment needs you.
+Without Claude, the badge stays until you look.
+This works for GitHub and Jira; from Confluence only the words around the mention are known.
+
 ## Team reviews
 
 When three or more people were asked for a review, it goes to the group "Team reviews". Those
