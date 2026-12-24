@@ -2,6 +2,10 @@
 
 Each version needs a section here. The pipeline shows it on the GitHub release, and the app links to it after an update.
 
+## 0.1.4
+
+- Marking a Jira or Confluence task as done also dismisses its notifications there. Under Settings > General you can choose to mark them as read or leave them instead.
+
 ## 0.1.3
 
 - After an update, a "What's new" button shows what changed. It is also under Settings > General.

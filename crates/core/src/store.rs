@@ -588,7 +588,13 @@ impl Store {
                 "UPDATE events SET resolved = 1 WHERE task_id = ?1 AND kind IN ('question', 'mention', 'changes_requested')",
                 [id],
             )?;
-            tx.execute("INSERT OR REPLACE INTO sync_state VALUES ('ticked:' || ?1, '1')", [id])?;
+            // With the time up to which the user could know what happened in Atlassian.
+            tx.execute(
+                "INSERT OR REPLACE INTO sync_state VALUES ('ticked:' || ?1, max(
+                   coalesce((SELECT CAST(value AS INTEGER) FROM sync_state WHERE name = 'atlassian_last_sync'), 0),
+                   coalesce((SELECT max(at) FROM events WHERE task_id = ?1 AND kind = 'mention'), 0)))",
+                [id],
+            )?;
         }
         tx.commit()?;
         self.task(id)
@@ -600,6 +606,18 @@ impl Store {
             "SELECT id FROM tasks JOIN sync_state ON name = 'ticked:' || id WHERE status = 'done' ORDER BY id",
         )?;
         Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// What happened in Atlassian after this time was not in Notifier yet when the user marked
+    /// the task as done.
+    pub fn known_until(&self, id: i64) -> Result<i64> {
+        Ok(self.state(&format!("ticked:{id}"))?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// Is the task about this item, rather than only naming it?
+    pub fn is_item_of(&self, node_id: &str, task: i64) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM items WHERE node_id = ?1 AND task_id = ?2)";
+        Ok(self.db.query_row(sql, params![node_id, task], |r| r.get(0))?)
     }
 
     pub fn tidied(&self, id: i64) -> Result<()> {
@@ -1405,6 +1423,21 @@ mod tests {
         s.set_status(2, Status::Done, NOW).unwrap();
         s.tidied(2).unwrap();
         assert!(s.ticked_off().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remembers_what_the_user_could_know() {
+        let mut s = Store::in_memory().unwrap();
+        s.apply(&item(1), true, &[event("m", Kind::Mention)], &[], false, NOW).unwrap();
+        let at = s.events(1).unwrap()[0].at;
+        s.set_status(1, Status::Done, NOW).unwrap();
+        assert_eq!(s.known_until(1).unwrap(), at);
+        s.set_state("atlassian_last_sync", &(at + 50).to_string()).unwrap();
+        s.set_status(1, Status::Done, NOW + 900).unwrap();
+        // A later check does not change what was known then.
+        s.set_state("atlassian_last_sync", &(at + 999).to_string()).unwrap();
+        assert_eq!(s.known_until(1).unwrap(), at + 50);
+        assert_eq!(s.known_until(9).unwrap(), 0);
     }
 
     #[test]

@@ -586,6 +586,8 @@ export component Main inherits Window {
     in property <[string]> inbox-choices;
     in property <int> inbox;
     callback pick-inbox(int);
+    in property <int> atlassian-inbox;
+    callback pick-atlassian-inbox(int);
     in property <bool> can-update;
     /// The newer version that can be installed.
     in property <string> update-ready;
@@ -725,6 +727,11 @@ export component Main inherits Window {
                                 HorizontalLayout {
                                     spacing: 6px; alignment: start;
                                     for c[i] in root.inbox-choices: Btn { label: c; primary: i == root.inbox; clicked => { root.pick-inbox(i); } }
+                                }
+                                Text { text: "And in Jira and Confluence. Removing dismisses what Notifier knew about when you marked the task as done."; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    for c[i] in root.inbox-choices: Btn { label: c; primary: i == root.atlassian-inbox; clicked => { root.pick-atlassian-inbox(i); } }
                                 }
                             }
                         }

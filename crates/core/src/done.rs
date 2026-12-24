@@ -3,7 +3,7 @@
 //! described here, so a new service needs no window code of its own.
 
 use crate::config::Config;
-use crate::inbox::GitHubInbox;
+use crate::inbox::{AtlassianInbox, GitHubInbox};
 use crate::pagerduty::Incidents;
 use crate::model::{Link, Status, Task};
 use crate::store::Store;
@@ -69,13 +69,14 @@ pub trait Provider: Sync {
     }
 
     /// Runs in the background once the task is done, and again later if it fails.
-    fn after(&self, _store: &Store, _config: &Config, _link: &Link) -> Result<()> {
+    fn after(&self, _store: &Store, _config: &Config, _task: i64, _link: &Link) -> Result<()> {
         Ok(())
     }
 }
 
 pub const PROVIDERS: &[&dyn Provider] = &[
     &GitHubInbox,
+    &AtlassianInbox,
     &Incidents,
     #[cfg(debug_assertions)]
     &Demo,
@@ -134,17 +135,25 @@ pub fn finish(providers: &[&dyn Provider], store: &mut Store, config: &Config, t
     store.set_status(task, Status::Done, now)
 }
 
-/// Handle the tasks that were marked as done since the last time.
+/// Handle the tasks that were marked as done since the last time. One that fails is tried again
+/// later, and does not hold up the others.
 pub fn after(providers: &[&dyn Provider], store: &Store, config: &Config) -> Result<()> {
+    let mut result = Ok(());
     for task in store.ticked_off()? {
+        let mut failed = false;
         for link in store.links(task)? {
             for p in providers.iter().filter(|p| p.owns(&link)) {
-                p.after(store, config, &link)?;
+                if let Err(e) = p.after(store, config, task, &link) {
+                    failed = true;
+                    result = Err(e);
+                }
             }
         }
-        store.tidied(task)?;
+        if !failed {
+            store.tidied(task)?;
+        }
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -175,10 +184,26 @@ mod tests {
             self.0.lock().unwrap().push(format!("{} {} {} {}", link.reference, a.choice, a.pick, a.comment));
             Ok(())
         }
+        fn after(&self, _: &Store, _: &Config, _: i64, link: &Link) -> Result<()> {
+            ensure!(link.reference != "P1", "no connection");
+            Ok(())
+        }
     }
 
     fn answer(choice: &str, comment: &str, pick: &str) -> Answer {
         Answer { choice: choice.into(), comment: comment.into(), pick: pick.into() }
+    }
+
+    #[test]
+    fn a_failure_does_not_hold_up_other_tasks() {
+        let mut s = Store::in_memory().unwrap();
+        for name in ["P1", "P2"] {
+            let id = s.add_task(name, None, 1).unwrap();
+            s.link(id, "incident", name, "").unwrap();
+            s.set_status(id, Status::Done, 2).unwrap();
+        }
+        assert!(after(&[&Pager::default()], &s, &Config::default()).is_err());
+        assert_eq!(s.ticked_off().unwrap(), [1]);
     }
 
     #[test]

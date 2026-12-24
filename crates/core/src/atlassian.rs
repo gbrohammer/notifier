@@ -1,12 +1,14 @@
-//! Reads Jira and Confluence through Atlassian's command-line tool. Only reads.
+//! Reads Jira and Confluence through Atlassian's command-line tool. The only thing it changes
+//! are the user's own notifications.
 
 use crate::boards::{Move, Sprint, Status, Workflow};
 use crate::derive::excerpt;
 use crate::github::Item;
 use crate::model::{Event, Kind};
-use crate::tools;
-use anyhow::{Result, bail};
-use serde_json::Value;
+use crate::store::Store;
+use crate::{tools, web};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 const TIME_LIMIT: Duration = Duration::from_secs(60);
@@ -122,6 +124,169 @@ impl Atlassian {
         let data = self.call(&["confluence", "search", "query", "--cql", &cql, "--limit", "50", "--excerpt"])?;
         Ok(items(&data["results"]).filter_map(|r| confluence_mention(r, now)).collect())
     }
+}
+
+/// The tool cannot change notifications, so this goes to the service behind it.
+const GRAPHQL: &str = "https://api.atlassian.com/graphql";
+const TOKEN: &str = "TWG_OAUTH_ACCESS_TOKEN";
+/// Pages of 50 notifications to look through.
+const PAGES: usize = 10;
+
+/// One notification in Atlassian's own inbox.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub id: String,
+    pub at: i64,
+    pub unread: bool,
+    pub url: String,
+}
+
+/// The user's notifications on one site.
+pub struct Account {
+    token: String,
+    /// Without it, the inbox looks empty.
+    route: String,
+}
+
+impl Atlassian {
+    pub fn account(&self, store: &Store, site: &str) -> Result<Account> {
+        let token = token()?;
+        let name = format!("atlassian_cloud:{site}");
+        let cloud = match store.state(&name)? {
+            Some(c) => c,
+            None => {
+                let query = "query NotifierSite($site: [String!]!) { tenantContexts(hostNames: $site) { cloudId } }";
+                let data = graphql(&token, query, json!({ "site": [site] })).map_err(Refused::error)?;
+                let id = data["tenantContexts"][0]["cloudId"].as_str().context("Atlassian does not know this site")?.to_string();
+                store.set_state(&name, &id)?;
+                id
+            }
+        };
+        Ok(Account { token, route: format!("ari:cloud:platform::site/{cloud}") })
+    }
+}
+
+impl Account {
+    /// The notifications under "Direct", newest first.
+    pub fn notices(&self) -> Result<Vec<Notice>> {
+        let query = "query NotifierInbox($site: String, $after: String) { notifications {
+            notificationFeed(first: 50, after: $after, flat: true, collabContextRoutingAri: $site, filter: { categoryFilter: direct }) {
+              pageInfo { hasNextPage endCursor }
+              nodes { headNotification { notificationId timestamp readState content { entity { url } } } } } } }";
+        let (mut out, mut after) = (vec![], Value::Null);
+        for _ in 0..PAGES {
+            let data = graphql(&self.token, query, json!({ "site": self.route, "after": after })).map_err(Refused::error)?;
+            let feed = &data["notifications"]["notificationFeed"];
+            if !feed["nodes"].is_array() {
+                bail!("Atlassian did not list the notifications");
+            }
+            out.extend(items(&feed["nodes"]).filter_map(notice));
+            after = feed["pageInfo"]["endCursor"].clone();
+            if feed["pageInfo"]["hasNextPage"] != true || after.is_null() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Dismiss these notifications, or mark them as read.
+    pub fn settle(&self, ids: &[String], dismiss: bool) -> Result<()> {
+        for part in ids.chunks(50) {
+            let change = |what: &str| {
+                let query = format!(
+                    "mutation NotifierDone($ids: [String!]!, $site: String) {{ notifications {{ {what}(ids: $ids, collabContextRoutingAri: $site) }} }}"
+                );
+                graphql(&self.token, &query, json!({ "ids": part, "site": self.route }))
+            };
+            let read = || change("markNotificationsByIdsAsRead").map_err(Refused::error);
+            if !dismiss {
+                read()?;
+                continue;
+            }
+            match change("archiveNotifications") {
+                Ok(_) => {}
+                // Atlassian's own pages use this, but it is not documented and may go away.
+                Err(Refused::Unknown(e)) => {
+                    eprintln!("notifications can no longer be dismissed, marking as read instead: {e}");
+                    read()?;
+                }
+                Err(e) => return Err(e.error()),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The sign-in of the tool, which renews it first when needed. It is not stored.
+fn token() -> Result<String> {
+    let mut cmd = tools::command(tools::Tool::Twg.name());
+    cmd.args(["env", "--exec", "--"]).env("DO_NOT_TRACK", "1").env("NO_COLOR", "1");
+    if cfg!(windows) {
+        cmd.args(["cmd", "/d", "/c", "set", TOKEN]);
+    } else {
+        cmd.args(["printenv", TOKEN]);
+    }
+    let out = tools::run(cmd, None, TIME_LIMIT)?;
+    // Never part of the message: what was printed may be secret.
+    token_in(&String::from_utf8_lossy(&out.stdout)).filter(|_| out.status.success()).context("twg did not share its sign-in")
+}
+
+fn token_in(printed: &str) -> Option<String> {
+    let line = printed.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let token = line.strip_prefix(TOKEN).and_then(|l| l.strip_prefix('=')).unwrap_or(line);
+    let plain = token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b));
+    (plain && !token.is_empty()).then(|| token.to_string())
+}
+
+#[derive(Debug)]
+enum Refused {
+    /// The service does not have what was asked for. Nothing was changed.
+    Unknown(String),
+    Other(anyhow::Error),
+}
+
+impl Refused {
+    fn error(self) -> anyhow::Error {
+        match self {
+            Refused::Unknown(e) => anyhow::anyhow!("Atlassian: {e}"),
+            Refused::Other(e) => e,
+        }
+    }
+}
+
+fn graphql(token: &str, query: &str, vars: Value) -> Result<Value, Refused> {
+    let bearer = format!("Bearer {token}");
+    let headers =
+        [("Authorization", bearer.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json"), ("X-ExperimentalApi", "opt-in")];
+    let body = json!({ "query": query, "variables": vars }).to_string();
+    let reply = web::send("POST", GRAPHQL, &headers, Some(&body)).map_err(Refused::Other)?;
+    answer(reply.status, &reply.body)
+}
+
+fn answer(status: u16, body: &str) -> Result<Value, Refused> {
+    let mut v: Value = serde_json::from_str(body).unwrap_or_default();
+    if let Some(e) = items(&v["errors"]).next() {
+        let said = text(&e["message"]);
+        return Err(match e["extensions"]["classification"].as_str() {
+            Some("ValidationError") => Refused::Unknown(said),
+            _ => Refused::Other(anyhow::anyhow!("Atlassian: {said}")),
+        });
+    }
+    if status != 200 || !v["data"].is_object() {
+        return Err(Refused::Other(anyhow::anyhow!("Atlassian answered with status {status}")));
+    }
+    Ok(v["data"].take())
+}
+
+fn notice(n: &Value) -> Option<Notice> {
+    let n = &n["headNotification"];
+    Some(Notice {
+        id: n["notificationId"].as_str()?.to_string(),
+        // Without a time, it cannot be said to be old enough.
+        at: Some(seconds(&n["timestamp"])).filter(|t| *t > 0)?,
+        unread: n["readState"] != "read",
+        url: text(&n["content"]["entity"]["url"]),
+    })
 }
 
 pub fn text(v: &Value) -> String {
@@ -240,7 +405,36 @@ fn confluence_mention(r: &Value, now: i64) -> Option<(Item, Event)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn reads_the_sign_in_on_every_system() {
+        assert_eq!(token_in("abc.d-e_f\n").as_deref(), Some("abc.d-e_f"));
+        assert_eq!(token_in("TWG_OAUTH_ACCESS_TOKEN=abc=\r\n").as_deref(), Some("abc="));
+        assert_eq!(token_in("Environment variable not defined"), None);
+        assert_eq!(token_in("\n"), None);
+    }
+
+    #[test]
+    fn tells_a_missing_call_from_a_failed_one() {
+        let gone = r#"{"errors":[{"message":"undefined","extensions":{"classification":"ValidationError"}}]}"#;
+        assert!(matches!(answer(200, gone), Err(Refused::Unknown(_))));
+        assert!(matches!(answer(400, gone), Err(Refused::Unknown(_))));
+        let failed = r#"{"errors":[{"message":"oops","extensions":{"classification":"DataFetchingException"}}],"data":{"notifications":null}}"#;
+        assert!(matches!(answer(200, failed), Err(Refused::Other(_))));
+        assert!(matches!(answer(502, "<html>"), Err(Refused::Other(_))));
+        assert_eq!(answer(200, r#"{"data":{"a":1}}"#).unwrap(), json!({ "a": 1 }));
+    }
+
+    #[test]
+    fn reads_a_notification() {
+        let n = |at: &str| {
+            json!({ "headNotification": { "notificationId": "x=", "timestamp": at, "readState": "unread",
+                    "content": { "entity": { "url": "https://x.net/browse/AB-1" } } } })
+        };
+        let got = notice(&n("2026-12-16T10:32:31.074Z")).unwrap();
+        assert_eq!(got, Notice { id: "x=".into(), at: 1797417151, unread: true, url: "https://x.net/browse/AB-1".into() });
+        assert_eq!(notice(&n("")), None);
+    }
 
     #[test]
     fn reads_both_ways_to_write_a_time() {

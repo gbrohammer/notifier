@@ -392,6 +392,13 @@ pub fn run(args: &[String]) -> Result<()> {
         })
     });
     let r = run.clone();
+    ui.on_pick_atlassian_inbox(move |i| {
+        r(&|s| match Inbox::ALL.get(i as usize) {
+            Some(c) => s.store.set_state("done_atlassian", c.1),
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
     ui.on_check_now(move || r(&|s| s.store.set_state("sync_now", "1")));
     let r = run.clone();
     ui.set_stages(model(Stage::ALL.iter().map(|x| x.label().into()).collect()));
@@ -767,8 +774,9 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     ui.set_away(s.away);
     let every = s.store.check_every(&Config::load().unwrap_or_default()).unwrap_or(900);
     ui.set_interval(INTERVALS.iter().position(|i| i.0 * 60 == every).map_or(-1, |i| i as i32));
-    let inbox = Inbox::wanted(&s.store).unwrap_or(Inbox::Read);
-    ui.set_inbox(Inbox::ALL.iter().position(|c| c.0 == inbox).map_or(-1, |i| i as i32));
+    let place = |inbox: anyhow::Result<Inbox>| inbox.ok().and_then(|x| Inbox::ALL.iter().position(|c| c.0 == x)).map_or(-1, |i| i as i32);
+    ui.set_inbox(place(Inbox::github(&s.store)));
+    ui.set_atlassian_inbox(place(Inbox::atlassian(&s.store)));
     let at = |long| groups::chosen(&s.store, long).ok().and_then(|l| Level::ALL.iter().position(|x| x.0 == l)).map_or(-1, |i| i as i32);
     ui.set_level(at(false));
     ui.set_level_long(at(true));

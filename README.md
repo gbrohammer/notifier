@@ -47,8 +47,8 @@ The gear opens the settings: tools, boards, starting at login, how often to chec
 (every 15 to 60 minutes) and updates.
 
 The icon left of a task shows what it asks of you: reply, review, code, fix, merge,
-test or look at a ticket. A click changes it. Marking a task as done also marks its GitHub notification as read; the
-settings can remove it from your inbox instead, or leave it alone. The number on the tray icon counts tasks
+test or look at a ticket. A click changes it. Marking a task as done also marks its GitHub notification as read, and
+dismisses its notifications in Jira and Confluence; the settings can change both. The number on the tray icon counts tasks
 with news you have not seen.
 
 ## Your pull requests
@@ -63,6 +63,10 @@ Tickets assigned to you become tasks when they are in the active sprint of their
 or already going on. Tickets on a board without sprints appear once they can be
 started. When a ticket moves, so does its task. Notifier never
 changes a ticket.
+
+When you mark a task as done, only the notifications about its own ticket or comment are
+dismissed, and only those from before the last check. Finishing a pull request leaves the
+notifications of its ticket alone.
 
 Every team names its statuses differently, so Claude reads what each one means. See
 and correct that under Boards in the settings.
