@@ -5,6 +5,8 @@ pub enum Kind {
     Question,
     Mention,
     ReviewRequested,
+    /// A review that many people were asked for, see [`crate::reviews`].
+    TeamReview,
     Assigned,
     /// Something is broken in production and assigned to the user.
     Incident,
@@ -26,10 +28,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 15] = [
+    pub const ALL: [Kind; 16] = [
         Kind::Question,
         Kind::Mention,
         Kind::ReviewRequested,
+        Kind::TeamReview,
         Kind::Assigned,
         Kind::Incident,
         Kind::Alert,
@@ -49,6 +52,7 @@ impl Kind {
             Kind::Question => "question",
             Kind::Mention => "mention",
             Kind::ReviewRequested => "review_requested",
+            Kind::TeamReview => "team_review",
             Kind::Assigned => "assigned",
             Kind::Incident => "incident",
             Kind::Alert => "alert",
@@ -73,6 +77,7 @@ impl Kind {
             Kind::Question => "Question",
             Kind::Mention => "Mention",
             Kind::ReviewRequested => "Review",
+            Kind::TeamReview => "Team review",
             Kind::Assigned => "Assigned",
             Kind::Incident => "Incident",
             Kind::Alert => "Followed incident",
@@ -105,7 +110,7 @@ impl Kind {
 
     /// True for conditions that hold or stop holding, as opposed to one-off events.
     pub fn is_state(self) -> bool {
-        matches!(self, Kind::ReviewRequested | Kind::Assigned | Kind::Incident | Kind::Alert | Kind::BuildFailed | Kind::Blocked)
+        matches!(self, Kind::ReviewRequested | Kind::TeamReview | Kind::Assigned | Kind::Incident | Kind::Alert | Kind::BuildFailed | Kind::Blocked)
     }
 }
 
@@ -231,6 +236,7 @@ pub struct Task {
     pub group_id: Option<i64>,
     /// The user took it out of a group, so it stays out.
     pub group_fixed: bool,
+    pub created_at: i64,
     pub done_at: Option<i64>,
     /// False when it closed by itself. None for tasks from before this was kept.
     pub done_by_user: Option<bool>,

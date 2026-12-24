@@ -35,10 +35,14 @@ export struct ToolRow {
 export struct DoneChoice { label: string, needs-comment: bool, takes-comment: bool, pick: string }
 export struct ServiceRow { id: string, name: string, on: bool }
 export struct GroupedRow { name: string, service: string, on: bool }
+/// A filter in the list, by its place among all of its kind.
+export struct Chip { index: int, label: string, on: bool }
 export struct PickRow { index: int, name: string }
 
 global Look {
-    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // Not the colour scheme itself: that is unknown while it follows the system.
+    property <color> letters: Palette.foreground;
+    out property <bool> dark: root.letters.to-hsv().value > 0.5;
     out property <brush> ground: dark ? #1f2226 : #fcfcfc;
     out property <brush> raised: dark ? #282c31 : #f4f6f8;
     out property <brush> rule: dark ? #3a3f45 : #e3e5e7;
@@ -490,6 +494,37 @@ component GearButton inherits IconButton {
     }
 }
 
+component FindButton inherits IconButton {
+    in property <bool> active;
+    label: "Search and filter" + (root.active ? ", on" : "");
+    icon: "M7 2 A5 5 0 1 1 6.99 2 M10.700 10.700 L14.500 14.500";
+    if root.active: Rectangle { x: 22px; y: 2px; width: 9px; height: 9px; border-radius: 4.5px; background: Look.blue; }
+}
+
+component FilterChip inherits Focusable {
+    in property <bool> on;
+    height: 30px; border-radius: 15px;
+    border-width: root.on ? 0px : 1px; border-color: Look.track;
+    background: root.on ? #17608f : self.hover ? Look.rule : transparent;
+    accessible-checkable: true; accessible-checked: root.on;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 12px;
+        Text { text: root.label; color: root.on ? white : Look.ink; font-size: 13px; vertical-alignment: center; }
+    }
+}
+
+component FilterRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <[Chip]> chips;
+    callback picked(int);
+    spacing: 10px;
+    VerticalLayout { width: 44px; alignment: start; Text { height: 30px; text: root.title; font-size: 13px; color: Look.soft; vertical-alignment: center; } }
+    FlexboxLayout {
+        horizontal-stretch: 1; spacing: 6px;
+        for c in root.chips: FilterChip { label: c.label; on: c.on; clicked => { root.picked(c.index); } }
+    }
+}
+
 component CloseButton inherits IconButton { label: "Close"; icon: "M3 3 L13 13 M13 3 L3 13"; }
 
 component SwitchCard inherits Rectangle {
@@ -532,6 +567,19 @@ export component Main inherits Window {
     in property <bool> away;
     in property <string> problem;
     in property <[TaskRow]> tasks;
+    in-out property <bool> find-open;
+    in-out property <string> find-text;
+    /// How much was found. Empty while nothing is looked for.
+    in property <string> found;
+    in property <[Chip]> find-sources;
+    in property <[Chip]> find-categories;
+    in property <[Chip]> find-sorts;
+    callback find(string);
+    callback find-source(int);
+    callback find-category(int);
+    callback find-sort(int);
+    callback find-clear;
+    function stop-finding() { root.find-text = ""; root.find-open = false; root.find-clear(); keys.focus(); }
     callback add(string);
     callback toggle(int);
     in property <[string]> snooze-choices;
@@ -588,6 +636,22 @@ export component Main inherits Window {
     callback pick-inbox(int);
     in property <int> atlassian-inbox;
     callback pick-atlassian-inbox(int);
+    in property <[string]> theme-choices;
+    out property <int> theme;
+    callback pick-theme(int);
+    public function use-theme(i: int) {
+        root.theme = i;
+        Palette.color-scheme = i == 1 ? ColorScheme.light : i == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+    in property <[string]> team-places;
+    in property <int> team-place;
+    callback pick-team-place(int);
+    in property <[string]> people-choices;
+    in property <int> people;
+    callback pick-people(int);
+    in property <[string]> keep-choices;
+    in property <int> keep;
+    callback pick-keep(int);
     in property <bool> can-update;
     /// The newer version that can be installed.
     in property <string> update-ready;
@@ -633,7 +697,8 @@ export component Main inherits Window {
 
     keys := FocusScope {
         key-pressed(e) => {
-            if (e.text == Key.Escape) { if (root.asking) { root.asking = false; } else { root.dismiss(); } return accept; }
+            if (e.text == Key.Escape) { if (root.asking) { root.asking = false; } else if (!root.setup && (root.find-open || root.found != "")) { root.stop-finding(); } else { root.dismiss(); } return accept; }
+            if (e.modifiers.control && e.text == "f" && !root.setup && !root.asking) { root.find-open = true; return accept; }
             return reject;
         }
         if root.setup: HorizontalLayout {
@@ -678,6 +743,17 @@ export component Main inherits Window {
                             background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
                             VerticalLayout {
                                 padding: 16px; spacing: 10px;
+                                Text { text: "Light or dark"; font-size: 15px; font-weight: 600; color: Look.ink; }
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    for c[i] in root.theme-choices: Btn { label: c; primary: i == root.theme; clicked => { root.pick-theme(i); } }
+                                }
+                            }
+                        }
+                        if root.section == 1: Rectangle {
+                            background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
+                            VerticalLayout {
+                                padding: 16px; spacing: 10px;
                                 HorizontalLayout {
                                     spacing: 10px;
                                     VerticalLayout {
@@ -709,6 +785,23 @@ export component Main inherits Window {
                             background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
                             VerticalLayout {
                                 padding: 16px; spacing: 10px;
+                                Text { text: "Team reviews"; font-size: 15px; font-weight: 600; color: Look.ink; }
+                                Text { text: "Pull requests that many people were asked to review, not just you. They do not count as waiting for you."; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    for c[i] in root.team-places: Btn { label: c; primary: i == root.team-place; clicked => { root.pick-team-place(i); } }
+                                }
+                                Text { text: "People asked before it is a team review, you included"; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    for c[i] in root.people-choices: Btn { label: c; primary: i == root.people; clicked => { root.pick-people(i); } }
+                                }
+                            }
+                        }
+                        if root.section == 1: Rectangle {
+                            background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
+                            VerticalLayout {
+                                padding: 16px; spacing: 10px;
                                 Text { text: "Check for updates of your work"; font-size: 15px; font-weight: 600; color: Look.ink; }
                                 Text { text: "How often Notifier looks for mentions, reviews and builds. " + root.last-check; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
                                 HorizontalLayout {
@@ -732,6 +825,18 @@ export component Main inherits Window {
                                 HorizontalLayout {
                                     spacing: 6px; alignment: start;
                                     for c[i] in root.inbox-choices: Btn { label: c; primary: i == root.atlassian-inbox; clicked => { root.pick-atlassian-inbox(i); } }
+                                }
+                            }
+                        }
+                        if root.section == 1: Rectangle {
+                            background: Look.raised; border-width: 1px; border-color: Look.track; border-radius: 6px;
+                            VerticalLayout {
+                                padding: 16px; spacing: 10px;
+                                Text { text: "Keep done tasks for"; font-size: 15px; font-weight: 600; color: Look.ink; }
+                                Text { text: "Older ones leave the list at once and are deleted within a day. Nothing changes on GitHub, in Jira or elsewhere."; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    for c[i] in root.keep-choices: Btn { label: c; primary: i == root.keep; clicked => { root.pick-keep(i); } }
                                 }
                             }
                         }
@@ -772,8 +877,28 @@ export component Main inherits Window {
                 HorizontalLayout {
                     Text { horizontal-stretch: 1; text: root.headline; font-size: 20px; font-weight: 700; color: Look.ink; vertical-alignment: center; }
                     if root.update-ready != "": Btn { height: 32px; label: "Update"; primary: true; clicked => { root.install-update(); } }
+                    FindButton { active: root.found != ""; clicked => { root.find-open = !root.find-open; } }
                     GearButton { count: root.alerts; clicked => { root.show-setup(true); } }
                     CloseButton { clicked => { root.dismiss(); } }
+                }
+                if root.find-open: VerticalLayout {
+                    spacing: 10px;
+                    LineEdit {
+                        height: 40px; font-size: 14px; placeholder-text: "Search all tasks";
+                        text <=> root.find-text;
+                        // Also when its own cross empties it.
+                        changed text => { root.find(self.text); }
+                        init => { self.focus(); }
+                    }
+                    FilterRow { title: "From"; chips: root.find-sources; picked(i) => { root.find-source(i); } }
+                    FilterRow { title: "Type"; chips: root.find-categories; picked(i) => { root.find-category(i); } }
+                    FilterRow { title: "Sort"; chips: root.find-sorts; picked(i) => { root.find-sort(i); } }
+                }
+                // Also while the filters are folded away, so that nothing is hidden unnoticed.
+                if root.found != "": HorizontalLayout {
+                    spacing: 10px;
+                    Text { horizontal-stretch: 1; text: root.found; font-size: 13px; color: Look.soft; vertical-alignment: center; overflow: elide; }
+                    FilterChip { label: "Clear"; clicked => { root.find-text = ""; root.find-clear(); } }
                 }
                 if !root.away: LineEdit {
                     height: 44px; font-size: 14px; placeholder-text: "Add a task";

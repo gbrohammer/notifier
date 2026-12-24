@@ -43,11 +43,12 @@ impl Provider for GitHubInbox {
         link.kind == "pr" || link.kind == "issue"
     }
 
-    fn after(&self, store: &Store, config: &Config, _task: i64, link: &Link) -> Result<()> {
+    fn after(&self, store: &Store, config: &Config, task: i64, link: &Link) -> Result<()> {
         let wanted = Inbox::github(store)?;
         match link.reference.split_once('#') {
             Some((repo, _)) if wanted != Inbox::Leave && !store.tool_is_off(Tool::Gh)? => {
-                GitHub { config }.settle(repo, &link.url, wanted == Inbox::Remove)
+                let done = store.task(task)?.done_at.unwrap_or(0);
+                GitHub { config }.settle(repo, &link.url, wanted == Inbox::Remove, done)
             }
             _ => Ok(()),
         }
@@ -200,7 +201,8 @@ mod tests {
                 }
                 let account = Atlassian.account(&s, host).unwrap();
                 let hits: Vec<Notice> = account.notices().unwrap().into_iter().filter(|n| about.matches(host, n)).collect();
-                println!("{} {:?} {about:?}: {:?}", t.id, t.status, hits.iter().map(|n| n.at).collect::<Vec<_>>());
+                let until = s.known_until(t.id).unwrap();
+                println!("{} {:?} {about:?}: {} found, {} would go", t.id, t.status, hits.len(), hits.iter().filter(|n| n.at <= until).count());
                 for dismiss in [true, false] {
                     println!("  {:#}", account.settle(&["bm9uZQ==".into()], dismiss).unwrap_err());
                 }

@@ -21,9 +21,14 @@ pub fn events(item: &Item, me: &str, config: &Config, now: i64) -> Vec<Event> {
 
     if item.open {
         let small_group = config.review_max_people == 0 || item.asked.len() <= config.review_max_people;
-        if (small_group && item.reviewers.iter().any(|r| is_me(r))) || (config.team_reviews && item.team_review && !mine) {
-            let who = name(&item.author);
-            add(format!("review:{}", item.node_id), Kind::ReviewRequested, format!("{who} is waiting for your review"), &item.url, item.created_at, false);
+        let asked_me = item.reviewers.iter().any(|r| is_me(r));
+        let (who, key) = (name(&item.author), format!("review:{}", item.node_id));
+        if asked_me && small_group {
+            add(key, Kind::ReviewRequested, format!("{who} is waiting for your review"), &item.url, item.created_at, false);
+        } else if asked_me {
+            add(key, Kind::TeamReview, format!("{who} asked {} people for a review", item.asked.len()), &item.url, item.created_at, false);
+        } else if config.team_reviews && item.team_review && !mine {
+            add(key, Kind::TeamReview, format!("{who} asked your team for a review"), &item.url, item.created_at, false);
         }
         if item.assignees.iter().any(|a| is_me(a)) && !mine {
             add(format!("assigned:{}", item.node_id), Kind::Assigned, format!("{place} is assigned to you"), &item.url, item.created_at, false);
@@ -297,18 +302,23 @@ mod tests {
     }
 
     #[test]
-    fn team_wide_requests_are_left_out() {
+    fn team_wide_requests_are_told_apart() {
         let mut i = pr("ann");
         i.reviewers = vec!["me".into()];
         i.asked = vec!["bob".into(), "me".into()];
         assert_eq!(kinds(&i), [(Kind::ReviewRequested, false)]);
         i.asked.push("eve".into());
-        assert!(kinds(&i).is_empty());
+        assert_eq!(kinds(&i), [(Kind::TeamReview, false)]);
         let all = Config { review_max_people: 0, ..Default::default() };
-        assert_eq!(events(&i, "me", &all, NOW).len(), 1);
+        assert_eq!(events(&i, "me", &all, NOW)[0].kind, Kind::ReviewRequested);
         // A mention there still counts.
         i.comments = vec![said("1", "ann", "@me thoughts?", NOW - 5)];
-        assert_eq!(kinds(&i), [(Kind::Mention, false)]);
+        assert_eq!(kinds(&i), [(Kind::TeamReview, false), (Kind::Mention, false)]);
+        // Asked through a team on GitHub only.
+        i = Item { team_review: true, ..pr("ann") };
+        assert!(kinds(&i).is_empty());
+        let teams = Config { team_reviews: true, ..Default::default() };
+        assert_eq!(events(&i, "me", &teams, NOW)[0].kind, Kind::TeamReview);
     }
 
     #[test]

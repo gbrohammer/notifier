@@ -81,7 +81,10 @@ fn room(store: &Store) -> Result<usize> {
 /// The level for the list as it is now. It counts tasks, not rows, so that grouping them does
 /// not make the list short and undo itself.
 fn level(store: &Store, now: i64) -> Result<Level> {
-    let open = store.tasks()?.iter().filter(|t| view::section(t, now).is_none()).count();
+    // The group of a service takes one row, however long it is.
+    let fixed = store.fixed_groups()?;
+    let alone = |t: &&Task| t.group_id.is_none_or(|g| !fixed.contains(&g));
+    let open = store.tasks()?.iter().filter(|t| view::section(t, now).is_none()).filter(alone).count();
     chosen(store, open > room(store)?)
 }
 
@@ -120,8 +123,12 @@ pub fn leave_out(store: &Store, tool: Tool, never: bool) -> Result<()> {
 /// Open tasks that Claude may group.
 fn candidates(store: &Store) -> Result<Vec<(Task, Vec<Link>)>> {
     let never = left_out(store)?;
+    let fixed = store.fixed_groups()?;
     let mut out = vec![];
     for t in store.tasks()?.into_iter().filter(|t| t.status != Status::Done && !t.group_fixed) {
+        if t.group_id.is_some_and(|g| fixed.contains(&g)) {
+            continue;
+        }
         let links = store.links(t.id)?;
         // Incidents are grouped by service already.
         if source(&links).is_none_or(|s| s != Tool::PagerDuty && !never.contains(&s)) {
@@ -167,7 +174,8 @@ pub fn update(store: &mut Store, config: &Config) -> Result<()> {
             "group": t.group_id.unwrap_or(0),
         }));
     }
-    let existing: Vec<_> = store.groups()?.iter().map(|g| json!({ "group": g.id, "name": g.name })).collect();
+    let fixed = store.fixed_groups()?;
+    let existing: Vec<_> = store.groups()?.iter().filter(|g| !fixed.contains(&g.id)).map(|g| json!({ "group": g.id, "name": g.name })).collect();
     let schema = json!({
         "type": "object",
         "properties": { "groups": { "type": "array", "items": {

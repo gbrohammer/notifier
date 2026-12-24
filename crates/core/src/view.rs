@@ -47,7 +47,7 @@ pub fn category(task: &Task, events: &[StoredEvent]) -> Category {
         t.stage.category()
     } else if task.mine {
         Category::Coding
-    } else if events.iter().any(|e| e.kind == Kind::ReviewRequested) {
+    } else if events.iter().any(|e| matches!(e.kind, Kind::ReviewRequested | Kind::TeamReview)) {
         Category::Review
     } else if task.status == Status::InProgress {
         Category::Coding
@@ -66,7 +66,7 @@ pub fn line(task: &Task, events: &[StoredEvent]) -> Option<String> {
         return Some(format!("Due {}", when::show(due)));
     }
     let open = |e: &&StoredEvent| !e.resolved;
-    [Kind::Question, Kind::Mention, Kind::Incident, Kind::BuildFailed, Kind::Blocked, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned]
+    [Kind::Question, Kind::Mention, Kind::Incident, Kind::BuildFailed, Kind::Blocked, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned, Kind::TeamReview]
         .into_iter()
         .find_map(|k| events.iter().filter(open).find(|e| e.kind == k))
         .map(|e| e.text.clone())

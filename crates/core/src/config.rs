@@ -13,10 +13,10 @@ pub struct Config {
     pub check_minutes: u64,
     /// Hours before an unread item that needs you is shown again. 0 turns it off.
     pub reminder_hours: i64,
-    /// Also treat review requests to your teams as requests to you.
+    /// Also list review requests to your teams on GitHub, as team reviews.
     pub team_reviews: bool,
-    /// List a review request only if at most this many people were asked, you included.
-    /// Larger groups usually mean the whole team was added. 0 lists every request.
+    /// With more people than this asked, you included, it is a team review. 0 treats every
+    /// request as meant for you. The settings page overrides it.
     pub review_max_people: usize,
     /// Event kinds that show a popup which stays until dealt with.
     pub popups: Vec<String>,
@@ -83,7 +83,7 @@ impl Config {
     /// when the rules in the code change.
     pub fn rules(&self) -> String {
         format!(
-            "2 {} {} {:?} {:?}",
+            "3 {} {} {:?} {:?}",
             self.team_reviews, self.review_max_people, self.extra_bots, self.ticket_projects
         )
     }

@@ -1,10 +1,12 @@
 //! The task window: design A, on the right of the main screen.
 
 use anyhow::{Context, Result};
-use notifier_core::model::{Category, Kind, Status, Task};
+use notifier_core::model::{Category, Kind, Status};
 use notifier_core::boards::Stage;
 use notifier_core::groups::Level;
+use notifier_core::find::{self, Find, Sort, Source};
 use notifier_core::inbox::Inbox;
+use notifier_core::reviews;
 use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
 use notifier_core::config::Config;
@@ -31,18 +33,35 @@ const PANEL: f64 = 56.0;
 /// Minutes between checks that the settings page offers.
 const INTERVALS: [(i64, &str); 4] = [(15, "15 min"), (30, "30 min"), (45, "45 min"), (60, "1 hour")];
 
+/// Most people asked for a review that is still meant for the user, as the settings page offers it.
+const PEOPLE: [(usize, &str); 4] = [(2, "3 or more"), (4, "5 or more"), (7, "8 or more"), (0, "Never")];
+
+/// Colours that the settings page offers, in the order that `use-theme` in main.slint knows.
+const THEMES: [(&str, &str); 3] = [("system", "Same as system"), ("light", "Light"), ("dark", "Dark")];
+
+/// Days to keep done tasks that the settings page offers.
+const KEEP: [(i64, &str); 5] = [(30, "1 month"), (90, "3 months"), (180, "6 months"), (365, "1 year"), (0, "Always")];
+
 struct State {
     store: Store,
     open: Option<i64>,
     open_groups: HashSet<i64>,
     /// Show done and snoozed tasks, not the open ones.
     away: bool,
+    find: Find,
     /// The rows on screen, and what they print, to change only what is different.
     rows: Rc<VecModel<TaskRow>>,
     prints: Vec<(i32, String)>,
     /// A question about finishing a task that is not on screen yet, and the one that is.
     ask: Option<(i64, done::Form)>,
     asked: Option<(i64, done::Form)>,
+}
+
+fn flip<T: PartialEq>(list: &mut Vec<T>, value: T) {
+    match list.iter().position(|x| *x == value) {
+        Some(at) => drop(list.remove(at)),
+        None => list.push(value),
+    }
 }
 
 /// Mark a task as done, or put the question of its service on screen first.
@@ -140,9 +159,13 @@ pub fn run(args: &[String]) -> Result<()> {
         ["--task", id] => id.parse().ok(),
         _ => None,
     };
+    let find = match args {
+        [name, text] if name == "--find" => Find { text: text.clone(), ..Find::default() },
+        _ => Find::default(),
+    };
     // A popup can be about a task that just ended.
     let away = open.and_then(|id| store.task(id).ok()).is_some_and(|t| view::section(&t, now()).is_some());
-    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, rows: Rc::default(), prints: vec![], ask: None, asked: None }));
+    let state = Rc::new(RefCell::new(State { store, open, open_groups: HashSet::new(), away, find, rows: Rc::default(), prints: vec![], ask: None, asked: None }));
     ui.set_tasks(ModelRc::from(state.borrow().rows.clone()));
     ui.set_setup(setup);
     ui.set_first_run(first_run && page.is_none());
@@ -196,6 +219,47 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             s.open = Some(id);
             Ok(())
+        })
+    });
+    ui.set_find_text(state.borrow().find.text.as_str().into());
+    ui.set_find_open(state.borrow().find.is_active());
+    let r = run.clone();
+    ui.on_find(move |text| {
+        r(&|s| {
+            s.find.text = text.to_string();
+            Ok(())
+        })
+    });
+    let r = run.clone();
+    ui.on_find_clear(move || {
+        r(&|s| {
+            s.find = Find::default();
+            Ok(())
+        })
+    });
+    let r = run.clone();
+    ui.on_find_source(move |i| {
+        r(&|s| {
+            if let Some(c) = Source::ALL.get(i as usize) {
+                flip(&mut s.find.sources, c.0);
+            }
+            Ok(())
+        })
+    });
+    let r = run.clone();
+    ui.on_find_category(move |i| {
+        r(&|s| {
+            if let Some(c) = Category::ALL.get(i as usize) {
+                flip(&mut s.find.categories, *c);
+            }
+            Ok(())
+        })
+    });
+    let r = run.clone();
+    ui.on_find_sort(move |i| {
+        r(&|s| match Sort::ALL.get(i as usize) {
+            Some(c) => s.store.set_state("list_sort", c.1),
+            None => Ok(()),
         })
     });
     let r = run.clone();
@@ -395,6 +459,44 @@ pub fn run(args: &[String]) -> Result<()> {
     ui.on_pick_atlassian_inbox(move |i| {
         r(&|s| match Inbox::ALL.get(i as usize) {
             Some(c) => s.store.set_state("done_atlassian", c.1),
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
+    ui.set_theme_choices(model(THEMES.iter().map(|t| t.1.into()).collect()));
+    ui.on_pick_theme(move |i| {
+        r(&|s| match THEMES.get(i as usize) {
+            Some(t) => s.store.set_state("theme", t.0),
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
+    ui.set_team_places(model(reviews::Place::ALL.iter().map(|p| p.2.into()).collect()));
+    ui.on_pick_team_place(move |i| {
+        r(&|s| match reviews::Place::ALL.get(i as usize) {
+            Some(p) => {
+                s.store.set_state("team_reviews", p.1)?;
+                tools::changed(&s.store, None)
+            }
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
+    ui.set_people_choices(model(PEOPLE.iter().map(|p| p.1.into()).collect()));
+    ui.on_pick_people(move |i| {
+        r(&|s| match PEOPLE.get(i as usize) {
+            Some((n, _)) => {
+                s.store.set_state("review_max_people", &n.to_string())?;
+                tools::changed(&s.store, None)
+            }
+            None => Ok(()),
+        })
+    });
+    let r = run.clone();
+    ui.set_keep_choices(model(KEEP.iter().map(|k| k.1.into()).collect()));
+    ui.on_pick_keep(move |i| {
+        r(&|s| match KEEP.get(i as usize) {
+            Some((days, _)) => s.store.set_state("keep_done", &days.to_string()),
             None => Ok(()),
         })
     });
@@ -774,6 +876,17 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     ui.set_away(s.away);
     let every = s.store.check_every(&Config::load().unwrap_or_default()).unwrap_or(900);
     ui.set_interval(INTERVALS.iter().position(|i| i.0 * 60 == every).map_or(-1, |i| i as i32));
+    let theme = s.store.state("theme").ok().flatten();
+    let theme = THEMES.iter().position(|t| theme.as_deref() == Some(t.0)).unwrap_or(0) as i32;
+    if ui.get_theme() != theme {
+        ui.invoke_use_theme(theme);
+    }
+    let team = reviews::Place::chosen(&s.store).ok();
+    ui.set_team_place(reviews::Place::ALL.iter().position(|p| Some(p.0) == team).map_or(-1, |i| i as i32));
+    let people = reviews::max_people(&s.store, &Config::load().unwrap_or_default()).ok();
+    ui.set_people(PEOPLE.iter().position(|p| Some(p.0) == people).map_or(-1, |i| i as i32));
+    let keep = s.store.keep_done().unwrap_or(-1);
+    ui.set_keep(KEEP.iter().position(|k| k.0 == keep).map_or(-1, |i| i as i32));
     let place = |inbox: anyhow::Result<Inbox>| inbox.ok().and_then(|x| Inbox::ALL.iter().position(|c| c.0 == x)).map_or(-1, |i| i as i32);
     ui.set_inbox(place(Inbox::github(&s.store)));
     ui.set_atlassian_inbox(place(Inbox::atlassian(&s.store)));
@@ -819,12 +932,16 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     }
     match rows(&s) {
         Err(e) => ui.set_problem(format!("{e:#}").into()),
-        Ok((headline, footer, tasks)) => {
+        Ok(List { headline, footer, found, sources, categories, sort, rows: tasks }) => {
             // The end of the day drops out of the menu in the afternoon.
             let choices: Vec<_> = when::snooze_choices_now().iter().map(|c| c.0.into()).collect();
             if ui.get_snooze_choices().row_count() != choices.len() {
                 ui.set_snooze_choices(model(choices));
             }
+            ui.set_found(found.into());
+            update_model(&ui.get_find_sources(), sources, |m| ui.set_find_sources(m));
+            update_model(&ui.get_find_categories(), categories, |m| ui.set_find_categories(m));
+            update_model(&ui.get_find_sorts(), sort, |m| ui.set_find_sorts(m));
             ui.set_headline(headline.into());
             ui.set_footer(footer.into());
             let State { rows, prints, .. } = &mut *s;
@@ -837,32 +954,58 @@ fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
 }
 
-fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
+/// What the list of tasks shows.
+struct List {
+    headline: String,
+    footer: String,
+    /// How many tasks match, while something is looked for.
+    found: String,
+    sources: Vec<Chip>,
+    categories: Vec<Chip>,
+    sort: Vec<Chip>,
+    rows: Vec<TaskRow>,
+}
+
+/// The filters that make a difference, and those that are on.
+fn chips(all: impl Iterator<Item = (&'static str, bool, bool)>) -> Vec<Chip> {
+    let all = all.enumerate().filter(|(_, (_, used, on))| *used || *on);
+    all.map(|(i, (label, _, on))| Chip { index: i as i32, label: label.into(), on }).collect()
+}
+
+fn rows(s: &State) -> Result<List> {
     let now = now();
     let (mut needs, mut done, mut snoozed) = (0, 0, 0);
-    let all = s.store.tasks()?;
-    for t in &all {
-        match view::section(t, now) {
-            None => needs += usize::from(view::needs_you(t, &s.store.events(t.id)?)),
+    let all = find::entries(&s.store, now)?;
+    for e in &all {
+        match e.section {
+            None => needs += usize::from(view::needs_you(&e.task, &e.events)),
             Some(view::Section::Snoozed) => snoozed += 1,
             Some(_) => done += 1,
         }
     }
-    let shown: Vec<(Option<view::Section>, Task)> = if s.away {
-        view::put_away(all, now).into_iter().map(|(section, t)| (Some(section), t)).collect()
-    } else {
-        all.into_iter().filter(|t| view::section(t, now).is_none()).map(|t| (None, t)).collect()
+    let chosen = Sort::chosen(&s.store)?;
+    let sources = chips(Source::ALL.iter().map(|c| (c.1, all.iter().any(|e| e.source == c.0), s.find.sources.contains(&c.0))));
+    let categories = chips(Category::ALL.iter().map(|c| (c.label(), all.iter().any(|e| e.category == *c), s.find.categories.contains(c))));
+    let sort = chips(Sort::ALL.iter().map(|c| (c.2, true, c.0 == chosen)));
+    let total = all.len();
+    let shown = find::pick(all, &s.find, chosen, s.away, &s.store.groups()?);
+    let found = match (s.find.is_active(), shown.len()) {
+        (false, _) => String::new(),
+        (true, 0) => "No task matches".into(),
+        (true, n) => format!("{n} of {total} tasks, with snoozed and done ones"),
     };
     let mut out = vec![];
     let mut group_of = vec![];
     let never = groups::left_out(&s.store)?;
+    // Has a setting of its own.
+    let team = s.store.fixed_group(reviews::GROUP)?;
+    let claude_groups = groups::enabled(&s.store)?;
     let mut last = None;
     let claude = s.store.tools()?.iter().any(|t| t.tool == Tool::Claude && t.access == Access::Ok && t.enabled != Some(false));
     let ai = claude && intake::enabled(&s.store)?;
-    for (section, t) in shown {
+    for find::Entry { task: t, events, links, section, category, .. } in shown {
         let is_done = t.status == Status::Done;
         let first_of = section.filter(|x| last.replace(*x) != Some(*x));
-        let events = s.store.events(t.id)?;
         let open = s.open == Some(t.id);
         let (badge, tone) = view::badge(&events).map_or((0, 0), |(n, tone)| (n as i32, tone_number(tone)));
         let mut status = t.status.label().to_string();
@@ -873,14 +1016,14 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
             status += &format!(", due {}", when::show(d));
         }
         let (first, rest) = if open { view::rows(&events) } else { (vec![], vec![]) };
-        let category = view::category(&t, &events);
         let talk = if open { s.store.talk(t.id)? } else { vec![] };
         let open_question = s.store.question(t.id)?;
         // The open question has its own place.
         let end = talk.len() - usize::from(open_question.is_some() && talk.last().is_some_and(|l| l.kind == "question"));
         let talk = talk[..end].iter().map(|l| TalkRow { you: l.kind != "question", text: l.text.as_str().into() }).collect();
-        let links = s.store.links(t.id)?;
-        group_of.push(t.group_id.filter(|_| groups::source(&links).is_none_or(|l| !never.contains(&l))));
+        let may_group = |g: &i64| Some(*g) == team || claude_groups && groups::source(&links).is_none_or(|l| !never.contains(&l));
+        // What was searched for should not hide behind a group.
+        group_of.push(t.group_id.filter(|g| section.is_none() && s.find.text.trim().is_empty() && may_group(g)));
         out.push(TaskRow {
             id: t.id as i32,
             title: t.title.as_str().into(),
@@ -910,8 +1053,8 @@ fn rows(s: &State) -> Result<(String, String, Vec<TaskRow>)> {
     }
     let footer = if s.away { "Back to open tasks".into() } else { format!("Show snoozed ({snoozed}) and done ({done})") };
     let headline = if s.away { "Snoozed and done".into() } else { view::headline(needs) };
-    let out = if s.away || !groups::enabled(&s.store)? { out } else { grouped(s, out, &group_of)? };
-    Ok((headline, footer, out))
+    let rows = grouped(s, out, &group_of)?;
+    Ok(List { headline, footer, found, sources, categories, sort, rows })
 }
 
 /// Put the tasks of a group behind one row, at the place of the first and so most urgent one.

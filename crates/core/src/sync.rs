@@ -5,6 +5,7 @@ use crate::derive;
 use crate::github::{GitHub, Item};
 use crate::model::{Fresh, Kind};
 use crate::pagerduty;
+use crate::reviews::{self, Place};
 use crate::store::Store;
 use crate::tickets;
 use anyhow::Result;
@@ -20,11 +21,13 @@ pub fn github(store: &mut Store, config: &Config) -> Result<Outcome> {
     let now = crate::now();
     let first = store.state("github_first_sync")?.is_none();
     let since = jiff::Timestamp::from_second(now - derive::MENTION_DAYS * 86400)?;
+    let place = Place::chosen(store)?;
+    let config = &Config { review_max_people: reviews::max_people(store, config)?, ..config.clone() };
     let source = GitHub { config };
     let (me, found) = source.discover(&since.to_string())?;
 
     // After a change of rules, look at everything again.
-    let choices = config.rules();
+    let choices = reviews::rules(place, config);
     let recheck = store.state("rules")?.as_deref() != Some(&choices);
 
     let mut ids: Vec<String> = vec![];
@@ -64,10 +67,24 @@ pub fn github(store: &mut Store, config: &Config) -> Result<Outcome> {
 
     let mut fresh = vec![];
     for item in items {
-        let events = derive::events(&item, &me, config, now);
+        let mut events = derive::events(&item, &me, config, now);
+        if place == Place::Skip {
+            events.retain(|e| e.kind != Kind::TeamReview);
+        }
+        let team = reviews::is_team(&events);
         let mine = item.is_pr && item.author.eq_ignore_ascii_case(&me);
         let keys = tickets::find_keys(&format!("{} {}", item.title, item.branch), &config.ticket_projects);
-        fresh.extend(store.apply(&item, mine, &events, &keys, first, now)?);
+        // What comes back because of another choice is no news.
+        let quiet = recheck && team;
+        let news = store.apply(&item, mine, &events, &keys, first || quiet, now)?;
+        if !quiet {
+            fresh.extend(news);
+        }
+        if team && place == Place::Group {
+            store.group_item(&item.node_id, reviews::GROUP, reviews::NAME, reviews::SUMMARY)?;
+        } else {
+            store.ungroup_item(&item.node_id, reviews::GROUP)?;
+        }
     }
     store.set_state("rules", &choices)?;
     if first {

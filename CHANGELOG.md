@@ -4,7 +4,12 @@ Each version needs a section here. The pipeline shows it on the GitHub release, 
 
 ## 0.1.4
 
+- Search and filter all tasks, snoozed and done ones as well, with the magnifier or Ctrl+F. Filter by where a task comes from and by type, and sort by urgency or age.
+- Reviews that three or more people were asked for are no longer left out. They have their own group, "Team reviews", and do not count as waiting for you. Settings > General has the choices. Those that Notifier closed before come back; what you marked as done stays done.
 - Marking a Jira or Confluence task as done also dismisses its notifications there. Under Settings > General you can choose to mark them as read or leave them instead.
+- This also happens once for the tasks that you marked as done before this version, on GitHub as well. What came in after you finished a task stays.
+- Notifier follows the light or dark setting of your system. Settings > General can now fix it to one of them.
+- Done tasks are deleted after 3 months. Choose another time, or keep them always, under Settings > General.
 
 ## 0.1.3
 

@@ -12,7 +12,9 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::path::Path;
 use std::time::Duration;
 
-const KEEP_EVENTS_DAYS: i64 = 90;
+const KEEP_ITEMS_DAYS: i64 = 90;
+/// Days that done tasks are kept, unless the user chose something else.
+const KEEP_DONE_DAYS: i64 = 90;
 
 const SCHEMA_1: &str = "
 CREATE TABLE tasks (
@@ -125,6 +127,19 @@ ALTER TABLE tasks ADD COLUMN sprint_end INTEGER;
 ALTER TABLE tasks ADD COLUMN standing TEXT;
 ";
 
+/// Tasks that the user finished before their notifications were handled. What they knew then is
+/// at least what the check before that had found.
+const SCHEMA_7: &str = "
+INSERT OR IGNORE INTO sync_state
+SELECT 'ticked:' || id, max(
+  done_at - 60 * coalesce((SELECT CAST(value AS INTEGER) FROM sync_state WHERE name = 'check_minutes'), 15),
+  coalesce((SELECT max(at) FROM events WHERE task_id = tasks.id AND kind = 'mention'), 0))
+FROM tasks WHERE status = 'done' AND done_by_user = 1 AND done_at IS NOT NULL;
+";
+
+/// Numbers of the groups that belong to a service.
+const FIXED: &str = "SELECT CAST(value AS INTEGER) FROM sync_state WHERE name LIKE 'group:%'";
+
 /// One line of the conversation about a task: a question, an answer or added context.
 #[derive(Debug, Clone)]
 pub struct Talk {
@@ -156,6 +171,7 @@ fn read_task(r: &Row) -> rusqlite::Result<Task> {
         title: r.get("title")?,
         status: Status::parse(&r.get::<_, String>("status")?),
         due_at: r.get("due_at")?,
+        created_at: r.get("created_at")?,
         snoozed_until: r.get("snoozed_until")?,
         category: r.get::<_, Option<String>>("category")?.and_then(|c| Category::parse(&c)),
         mine: r.get("mine")?,
@@ -203,7 +219,7 @@ impl Store {
         db.pragma_update(None, "cache_size", -512)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 6, "the database was made by a newer version of notifier");
+        ensure!(version <= 7, "the database was made by a newer version of notifier");
         if version < 1 {
             tx.execute_batch(SCHEMA_1)?;
         }
@@ -221,7 +237,10 @@ impl Store {
         }
         if version < 6 {
             tx.execute_batch(SCHEMA_6)?;
-            tx.pragma_update(None, "user_version", 6)?;
+        }
+        if version < 7 {
+            tx.execute_batch(SCHEMA_7)?;
+            tx.pragma_update(None, "user_version", 7)?;
         }
         tx.commit()?;
         Ok(Store { db })
@@ -287,7 +306,7 @@ impl Store {
         let own_open = (mine || item.keep) && item.open;
         let wanted = own_open
             || events.iter().any(|e| {
-                !e.handled && matches!(e.kind, Kind::Mention | Kind::ReviewRequested | Kind::Assigned)
+                !e.handled && matches!(e.kind, Kind::Mention | Kind::ReviewRequested | Kind::TeamReview | Kind::Assigned)
             });
         let task_id = match existing {
             Some(id) => Some(id),
@@ -344,7 +363,11 @@ impl Store {
             text: text.into(),
             url: url.into(),
         };
+        // A team review is not urgent, but its task has to be there while it is wanted.
+        let mut wanted_again = false;
         for e in events {
+            // The same request can become one for the whole team, or the other way round.
+            tx.execute("UPDATE events SET kind = ?2, text = ?3 WHERE key = ?1 AND kind <> ?2", [&e.key, e.kind.as_str(), &e.text])?;
             let old: Option<bool> = tx
                 .query_row("SELECT resolved FROM events WHERE key = ?1", [&e.key], |r| r.get(0))
                 .optional()?;
@@ -360,11 +383,13 @@ impl Store {
                 }
                 // A state that had cleared is back, such as a check failing again.
                 Some(true) if e.kind.is_state() => {
+                    let quiet = baseline && !e.kind.needs_you();
                     tx.execute(
-                        "UPDATE events SET resolved = 0, read = 0, at = ?2, seen_at = ?2, url = ?3 WHERE key = ?1",
-                        params![e.key, now, e.url],
+                        "UPDATE events SET resolved = 0, read = ?4, at = ?2, seen_at = ?2, url = ?3 WHERE key = ?1",
+                        params![e.key, now, e.url, quiet],
                     )?;
-                    true
+                    wanted_again |= e.kind == Kind::TeamReview;
+                    !quiet
                 }
                 Some(false) if e.handled => {
                     tx.execute("UPDATE events SET resolved = 1, read = 1 WHERE key = ?1", [&e.key])?;
@@ -398,7 +423,7 @@ impl Store {
         let done = status == "done";
         let waiting: i64 = tx.query_row(
             "SELECT count(*) FROM events WHERE task_id = ?1 AND resolved = 0
-             AND kind IN ('mention', 'review_requested', 'assigned')",
+             AND kind IN ('mention', 'review_requested', 'team_review', 'assigned')",
             [task_id],
             |r| r.get(0),
         )?;
@@ -408,7 +433,7 @@ impl Store {
         if done && reopened && fresh.is_empty() {
             fresh.push(news(Kind::Created, "Reopened", &item.url));
         }
-        if done && (reopened || fresh.iter().any(|f| f.kind.needs_you())) {
+        if done && (reopened || wanted_again || fresh.iter().any(|f| f.kind.needs_you())) {
             let back = if mine && item.open { Status::InProgress } else { Status::Todo };
             set_status(&tx, task_id, back, false, now)?;
         } else if !done && waiting == 0 && !own_open {
@@ -889,11 +914,11 @@ impl Store {
     pub fn set_groups(&mut self, groups: &[Proposal]) -> Result<()> {
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Groups that come from a service are not Claude's to change.
-        const FIXED: &str = "SELECT CAST(value AS INTEGER) FROM sync_state WHERE name LIKE 'group:%'";
         tx.execute(&format!("UPDATE tasks SET group_id = NULL WHERE status <> 'done' AND group_id NOT IN ({FIXED})"), [])?;
         let mut kept = vec![];
         for g in groups {
-            let known = tx.execute("UPDATE groups SET name = ?2, summary = ?3 WHERE id = ?1", params![g.group, g.name, g.summary])?;
+            let sql = format!("UPDATE groups SET name = ?2, summary = ?3 WHERE id = ?1 AND id NOT IN ({FIXED})");
+            let known = tx.execute(&sql, params![g.group, g.name, g.summary])?;
             let id = if known == 1 {
                 g.group
             } else {
@@ -907,6 +932,25 @@ impl Store {
         }
         tx.execute(&format!("DELETE FROM groups WHERE id NOT IN ({}) AND id NOT IN ({FIXED})", kept.join(",")), [])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Groups that belong to a service, see [`Store::group_item`].
+    pub fn fixed_groups(&self) -> Result<Vec<i64>> {
+        Ok(self.db.prepare(FIXED)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn fixed_group(&self, key: &str) -> Result<Option<i64>> {
+        Ok(self.state(&format!("group:{key}"))?.and_then(|v| v.parse().ok()))
+    }
+
+    /// Take the task of an item out of such a group, when it is in there.
+    pub fn ungroup_item(&self, node_id: &str, key: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE tasks SET group_id = NULL WHERE id = (SELECT task_id FROM items WHERE node_id = ?1)
+             AND group_id = (SELECT CAST(value AS INTEGER) FROM sync_state WHERE name = 'group:' || ?2)",
+            [node_id, key],
+        )?;
         Ok(())
     }
 
@@ -1019,15 +1063,41 @@ impl Store {
         Ok(tasks)
     }
 
-    /// Drop old finished events, and items nobody has looked at for as long.
+    /// Days that done tasks are kept. 0 keeps them for good.
+    pub fn keep_done(&self) -> Result<i64> {
+        let chosen = self.state("keep_done")?.and_then(|d| d.parse().ok());
+        Ok(chosen.filter(|d| *d >= 0).unwrap_or(KEEP_DONE_DAYS))
+    }
+
+    /// All tasks, without those that were done too long ago.
+    pub fn current_tasks(&self, now: i64) -> Result<Vec<Task>> {
+        let days = self.keep_done()?;
+        let old = |t: &Task| days > 0 && t.status == Status::Done && t.done_at.is_some_and(|at| at < now - days * 86400);
+        Ok(self.tasks()?.into_iter().filter(|t| !old(t)).collect())
+    }
+
+    /// Drop tasks that were done too long ago, and items nobody has looked at for long.
     pub fn clean(&self, now: i64) -> Result<()> {
-        let old = now - KEEP_EVENTS_DAYS * 86400;
+        let days = self.keep_done()?;
+        if days > 0 {
+            // What is still going on would come back as a new task, so that one is only hidden:
+            // GitHub and PagerDuty say what is open, and Jira tickets are read at each check for
+            // as long as they matter.
+            self.db.execute(
+                "DELETE FROM tasks WHERE status = 'done' AND done_at < ?1
+                 AND NOT EXISTS (SELECT 1 FROM sync_state WHERE name = 'ticked:' || tasks.id)
+                 AND NOT EXISTS (SELECT 1 FROM items WHERE task_id = tasks.id AND CASE
+                   WHEN node_id LIKE 'confluence:%' THEN 0
+                   WHEN node_id LIKE 'jira:%' THEN seen_at > ?2 - 7 * 86400
+                   ELSE open IS NOT 0 END)",
+                [now - days * 86400, self.state("atlassian_last_sync")?.and_then(|s| s.parse().ok()).unwrap_or(0)],
+            )?;
+        }
+        // A page in Confluence counts only the first time, so it has to be remembered.
         self.db.execute(
-            "DELETE FROM events WHERE at < ?1 AND seen_at < ?1 AND read = 1
-             AND task_id IN (SELECT id FROM tasks WHERE status = 'done')",
-            [old],
+            "DELETE FROM items WHERE seen_at < ?1 AND task_id IS NULL AND node_id NOT LIKE 'confluence:%'",
+            [now - KEEP_ITEMS_DAYS * 86400],
         )?;
-        self.db.execute("DELETE FROM items WHERE seen_at < ?1 AND task_id IS NULL", [old])?;
         Ok(())
     }
 }
@@ -1070,7 +1140,7 @@ fn worded(title: &str, item: &Item, mine: bool, events: &[Event]) -> String {
     let has = |k| events.iter().any(|e| e.kind == k && !e.handled);
     if mine {
         title.into()
-    } else if has(Kind::ReviewRequested) {
+    } else if has(Kind::ReviewRequested) || has(Kind::TeamReview) {
         format!("Review “{title}”")
     } else if has(Kind::Mention) {
         format!("Reply on “{title}”")
@@ -1441,6 +1511,40 @@ mod tests {
     }
 
     #[test]
+    fn team_reviews_come_back_unless_ticked_off() {
+        let mut s = Store::in_memory().unwrap();
+        for n in [1, 2] {
+            s.apply(&item(n), false, &[event(&format!("r{n}"), Kind::ReviewRequested)], &[], false, NOW).unwrap();
+        }
+        // The first closed by itself, the second by the user.
+        s.apply(&item(1), false, &[], &[], false, NOW).unwrap();
+        s.set_status(2, Status::Done, NOW).unwrap();
+        for n in [1, 2] {
+            let team = event(&format!("r{n}"), Kind::TeamReview);
+            assert!(s.apply(&item(n), false, &[team], &[], true, NOW + 1).unwrap().is_empty());
+            s.group_item(&format!("N{n}"), "reviews:team", "Team reviews", "s").unwrap();
+        }
+        assert_eq!([1, 2].map(|n| s.task(n).unwrap().status), [Status::Todo, Status::Done]);
+        let e = &s.events(1).unwrap()[0];
+        assert_eq!((e.kind, e.read, e.resolved), (Kind::TeamReview, true, false));
+        assert_eq!((s.count_needing_you(NOW).unwrap(), s.count_unseen(NOW).unwrap()), (0, 0));
+
+        // Claude cannot rename the group or add to it.
+        let other = s.add_task("Other", None, NOW).unwrap();
+        let team = s.task(1).unwrap().group_id.unwrap();
+        assert_eq!(s.fixed_groups().unwrap(), [team]);
+        s.set_groups(&[Proposal { group: team, name: "Mine".into(), summary: "s".into(), tasks: vec![other] }]).unwrap();
+        assert_ne!(s.task(other).unwrap().group_id, Some(team));
+        assert_eq!(s.groups().unwrap()[0].name, "Team reviews");
+
+        s.ungroup_item("N1", "reviews:team").unwrap();
+        assert_eq!(s.task(1).unwrap().group_id, None);
+        // Nobody asks any more.
+        s.apply(&item(1), false, &[], &[], false, NOW + 2).unwrap();
+        assert_eq!(s.task(1).unwrap().status, Status::Done);
+    }
+
+    #[test]
     fn done_tasks_come_back() {
         let mut s = Store::in_memory().unwrap();
         let done = |s: &mut Store| {
@@ -1506,12 +1610,88 @@ mod tests {
     #[test]
     fn cleaning_keeps_open_work() {
         let mut s = Store::in_memory().unwrap();
-        s.apply(&item(1), false, &[event("m", Kind::Mention)], &[], false, NOW).unwrap();
         let later = NOW + 100 * 86400;
+        let named = |n: i64, open| (Item { open, ..item(n) }, [event(&format!("m{n}"), Kind::Mention)]);
+        for (n, open) in [(1, false), (2, false), (3, true)] {
+            let (i, e) = named(n, open);
+            s.apply(&i, false, &e, &[], false, NOW).unwrap();
+        }
+        s.add_task("Call Tom", None, NOW).unwrap();
+        for id in [2, 3, 4] {
+            s.set_status(id, Status::Done, NOW).unwrap();
+            s.tidied(id).unwrap();
+        }
+        let ids = |tasks: Vec<Task>| tasks.iter().map(|t| t.id).collect::<Vec<_>>();
+        s.clean(NOW + 89 * 86400).unwrap();
+        assert_eq!(ids(s.current_tasks(NOW + 89 * 86400).unwrap()).len(), 4);
+        s.set_state("keep_done", "0").unwrap();
         s.clean(later).unwrap();
-        assert_eq!(s.events(1).unwrap().len(), 1);
+        assert_eq!(ids(s.current_tasks(later).unwrap()).len(), 4);
+
+        s.set_state("keep_done", "90").unwrap();
+        s.clean(later).unwrap();
+        let mut left = ids(s.tasks().unwrap());
+        left.sort();
+        assert_eq!(left, [1, 3]);
+        assert_eq!(ids(s.current_tasks(later).unwrap()), [1]);
+        // Its page is still open, and what the user ticked off does not come back.
+        let (i, e) = named(3, true);
+        assert!(s.apply(&i, false, &e, &[], false, later).unwrap().is_empty());
+        assert_eq!(s.task(3).unwrap().status, Status::Done);
+        s.apply(&named(3, false).0, false, &e, &[], false, later).unwrap();
+        s.clean(later).unwrap();
+        assert_eq!(ids(s.tasks().unwrap()), [1]);
+    }
+
+    #[test]
+    fn cleaning_follows_jira_and_confluence() {
+        let mut s = Store::in_memory().unwrap();
+        let later = NOW + 100 * 86400;
+        for (n, id) in [(1, "jira:AB-1"), (2, "jira:AB-2"), (3, "confluence:7")] {
+            let i = Item { node_id: id.into(), key: id.into(), link: Some("page"), ..item(n) };
+            s.apply(&i, false, &[event(id, Kind::Mention)], &[], false, NOW).unwrap();
+            s.set_status(n, Status::Done, NOW).unwrap();
+            s.tidied(n).unwrap();
+        }
+        // Still read at every check.
+        let i = Item { node_id: "jira:AB-2".into(), key: "jira:AB-2".into(), link: Some("page"), ..item(2) };
+        s.apply(&i, false, &[], &[], false, later).unwrap();
+        s.set_state("atlassian_last_sync", &later.to_string()).unwrap();
+        s.clean(later).unwrap();
+        assert_eq!(s.tasks().unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [2]);
+        assert!(s.item_version("confluence:7").unwrap().is_some());
+        assert!(s.item_version("jira:AB-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn unfinished_clean_up_comes_first() {
+        let mut s = Store::in_memory().unwrap();
+        s.add_task("Call Tom", None, NOW).unwrap();
         s.set_status(1, Status::Done, NOW).unwrap();
-        s.clean(later).unwrap();
-        assert!(s.events(1).unwrap().is_empty());
+        s.clean(NOW + 400 * 86400).unwrap();
+        assert_eq!(s.ticked_off().unwrap(), [1]);
+        s.tidied(1).unwrap();
+        s.clean(NOW + 400 * 86400).unwrap();
+        assert!(s.tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn upgrade_tidies_what_the_user_finished_before() {
+        let mut s = Store::in_memory().unwrap();
+        for (n, by) in [(1, Some(true)), (2, Some(false)), (3, None), (4, Some(true)), (5, Some(true))] {
+            s.add_task("Old", None, NOW).unwrap();
+            s.db.execute("UPDATE tasks SET status = 'done', done_at = ?2, done_by_user = ?3 WHERE id = ?1", params![n, NOW, by]).unwrap();
+        }
+        s.apply(&item(9), false, &[Event { at: NOW - 60, ..event("m", Kind::Mention) }], &[], false, NOW).unwrap();
+        s.db.execute("UPDATE events SET task_id = 4", []).unwrap();
+        // Already waiting, with a time of its own.
+        s.set_state("ticked:5", "7").unwrap();
+        s.db.pragma_update(None, "user_version", 6).unwrap();
+        let s = Store::setup(s.db).unwrap();
+        assert_eq!(s.ticked_off().unwrap(), [1, 4, 5]);
+        assert_eq!([1, 4, 5].map(|n| s.known_until(n).unwrap()), [NOW - 900, NOW - 60, 7]);
+        // Only once.
+        s.tidied(1).unwrap();
+        assert_eq!(Store::setup(s.db).unwrap().ticked_off().unwrap(), [4, 5]);
     }
 }

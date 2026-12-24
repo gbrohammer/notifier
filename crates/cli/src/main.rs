@@ -91,6 +91,9 @@ enum Cmd {
         /// Open this task
         #[arg(long)]
         task: Option<i64>,
+        /// Search in all tasks
+        #[arg(long)]
+        find: Option<String>,
         /// Open the settings
         #[arg(long)]
         setup: bool,
@@ -142,8 +145,9 @@ fn main() -> Result<()> {
     match command {
         Cmd::Service { action } => return service(action),
         Cmd::Daemon => return notifier_daemon::run(),
-        Cmd::Window { task, setup, general, boards } => {
+        Cmd::Window { task, find, setup, general, boards } => {
             let mut args = vec![];
+            args.extend(find.map(|text| vec!["--find".to_string(), text]).unwrap_or_default());
             args.extend(task.map(|id| vec!["--task".to_string(), id.to_string()]).unwrap_or_default());
             args.extend(setup.then(|| "--setup".to_string()));
             args.extend(general.then(|| "--general".to_string()));

@@ -78,7 +78,7 @@ pub fn list(store: &Store, config: &Config, all: bool) -> Result<()> {
 fn away_text(store: &Store) -> Result<String> {
     let mut out = String::new();
     let mut last = None;
-    for (section, t) in view::put_away(store.tasks()?, now()) {
+    for (section, t) in view::put_away(store.current_tasks(now())?, now()) {
         if last.replace(section) != Some(section) {
             out += &format!("\n{}\n", paint(BOLD, section.label()));
         }

@@ -48,8 +48,22 @@ The gear opens the settings: tools, boards, starting at login, how often to chec
 
 The icon left of a task shows what it asks of you: reply, review, code, fix, merge,
 test or look at a ticket. A click changes it. Marking a task as done also marks its GitHub notification as read, and
-dismisses its notifications in Jira and Confluence; the settings can change both. The number on the tray icon counts tasks
+dismisses its notifications in Jira and Confluence; the settings can change both. Done tasks are deleted after 3 months, or
+when you choose. The number on the tray icon counts tasks
 with news you have not seen.
+
+## Search and filter
+
+The magnifier, or Ctrl+F, unfolds a search field and filters: where a task comes from and what
+type it is. They work together, and cover snoozed and done tasks too. You can also sort by
+urgency or by age. Esc clears it all.
+
+## Team reviews
+
+When three or more people were asked for a review, it goes to the group "Team reviews". Those
+make no lasting popup and do not count as waiting for you, until someone mentions you there.
+Under General in the settings you can change the number, list them between your other tasks,
+or leave them out.
 
 ## Your pull requests
 
@@ -123,8 +137,8 @@ Optional, in `~/.config/notifier/config.toml` on Linux,
 ```toml
 check_minutes = 15
 reminder_hours = 4        # 0 turns reminders off
-team_reviews = false      # also count review requests to your teams
-review_max_people = 2     # skip reviews where more people were asked; 0 lists all
+team_reviews = false      # also list review requests to your teams on GitHub
+review_max_people = 2     # with more people asked it is a team review; 0 for never
 popups = ["mention", "review_requested", "assigned", "build_failed"]
 toasts = true             # short messages for all other new or changed tasks
 ai_errors = true          # let Claude read unexpected tool errors and suggest a fix
