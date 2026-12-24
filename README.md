@@ -54,8 +54,8 @@ with news you have not seen.
 
 ## Search and filter
 
-The magnifier, or Ctrl+F, unfolds a search field and filters: where a task comes from and what
-type it is. They work together, and cover snoozed and done tasks too. You can also sort by
+The magnifier, or Ctrl+F, unfolds a search field and filters: where a task comes from, what
+type it is, and its status, such as in progress. They work together, and cover snoozed and done tasks too. You can also sort by
 urgency or by age. Esc clears it all.
 
 ## Team reviews

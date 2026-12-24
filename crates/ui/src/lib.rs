@@ -266,6 +266,15 @@ pub fn run(args: &[String]) -> Result<()> {
         })
     });
     let r = run.clone();
+    ui.on_find_status(move |i| {
+        r(&|s| {
+            if let Some(c) = Status::ALL.get(i as usize) {
+                flip(&mut s.find.statuses, *c);
+            }
+            Ok(())
+        })
+    });
+    let r = run.clone();
     ui.on_find_sort(move |i| {
         r(&|s| match Sort::ALL.get(i as usize) {
             Some(c) => s.store.set_state("list_sort", c.1),
@@ -956,7 +965,7 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     }
     match rows(&s) {
         Err(e) => ui.set_problem(format!("{e:#}").into()),
-        Ok(List { headline, footer, found, sources, categories, sort, rows: tasks }) => {
+        Ok(List { headline, footer, found, sources, categories, statuses, sort, rows: tasks }) => {
             // The end of the day drops out of the menu in the afternoon.
             let choices: Vec<_> = when::snooze_choices_now().iter().map(|c| c.0.into()).collect();
             if ui.get_snooze_choices().row_count() != choices.len() {
@@ -965,6 +974,7 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
             ui.set_found(found.into());
             update_model(&ui.get_find_sources(), sources, |m| ui.set_find_sources(m));
             update_model(&ui.get_find_categories(), categories, |m| ui.set_find_categories(m));
+            update_model(&ui.get_find_statuses(), statuses, |m| ui.set_find_statuses(m));
             update_model(&ui.get_find_sorts(), sort, |m| ui.set_find_sorts(m));
             ui.set_headline(headline.into());
             ui.set_footer(footer.into());
@@ -986,6 +996,7 @@ struct List {
     found: String,
     sources: Vec<Chip>,
     categories: Vec<Chip>,
+    statuses: Vec<Chip>,
     sort: Vec<Chip>,
     rows: Vec<TaskRow>,
 }
@@ -1010,6 +1021,7 @@ fn rows(s: &State) -> Result<List> {
     let chosen = Sort::chosen(&s.store)?;
     let sources = chips(Source::ALL.iter().map(|c| (c.1, all.iter().any(|e| e.source == c.0), s.find.sources.contains(&c.0))));
     let categories = chips(Category::ALL.iter().map(|c| (c.label(), all.iter().any(|e| e.category == *c), s.find.categories.contains(c))));
+    let statuses = chips(Status::ALL.iter().map(|c| (c.label(), all.iter().any(|e| e.task.status == *c), s.find.statuses.contains(c))));
     let sort = chips(Sort::ALL.iter().map(|c| (c.2, true, c.0 == chosen)));
     let total = all.len();
     let shown = find::pick(all, &s.find, chosen, s.away, &s.store.groups()?);
@@ -1082,7 +1094,7 @@ fn rows(s: &State) -> Result<List> {
     let footer = if s.away { "Back to open tasks".into() } else { format!("Show snoozed ({snoozed}) and done ({done})") };
     let headline = if s.away { "Snoozed and done".into() } else { view::headline(needs) };
     let rows = grouped(s, out, &group_of)?;
-    Ok(List { headline, footer, found, sources, categories, sort, rows })
+    Ok(List { headline, footer, found, sources, categories, statuses, sort, rows })
 }
 
 /// Put the tasks of a group behind one row, at the place of the first and so most urgent one.

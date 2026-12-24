@@ -2,6 +2,10 @@
 
 Each version needs a section here. The pipeline shows it on the GitHub release, and the app links to it after an update.
 
+## 0.1.6
+
+- Filter tasks by status, such as in progress.
+
 ## 0.1.5
 
 - Tickets of the current sprint that are still to do have their own group, one for each board.

@@ -588,10 +588,12 @@ export component Main inherits Window {
     in property <string> found;
     in property <[Chip]> find-sources;
     in property <[Chip]> find-categories;
+    in property <[Chip]> find-statuses;
     in property <[Chip]> find-sorts;
     callback find(string);
     callback find-source(int);
     callback find-category(int);
+    callback find-status(int);
     callback find-sort(int);
     callback find-clear;
     function stop-finding() { root.find-text = ""; root.find-open = false; root.find-clear(); keys.focus(); }
@@ -913,6 +915,7 @@ export component Main inherits Window {
                     }
                     FilterRow { title: "From"; chips: root.find-sources; picked(i) => { root.find-source(i); } }
                     FilterRow { title: "Type"; chips: root.find-categories; picked(i) => { root.find-category(i); } }
+                    FilterRow { title: "Status"; chips: root.find-statuses; picked(i) => { root.find-status(i); } }
                     FilterRow { title: "Sort"; chips: root.find-sorts; picked(i) => { root.find-sort(i); } }
                 }
                 // Also while the filters are folded away, so that nothing is hidden unnoticed.

@@ -130,6 +130,8 @@ pub enum Status {
 }
 
 impl Status {
+    pub const ALL: [Status; 4] = [Status::Todo, Status::InProgress, Status::Waiting, Status::Done];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Todo => "todo",

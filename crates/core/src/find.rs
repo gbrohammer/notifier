@@ -1,7 +1,7 @@
 //! Search, filters and order of the list. They cover open, snoozed and done tasks alike.
 
 use crate::groups;
-use crate::model::{Category, Link, StoredEvent, Task};
+use crate::model::{Category, Link, Status, StoredEvent, Task};
 use crate::store::Store;
 use crate::tools::Tool;
 use crate::view::{self, Section};
@@ -60,6 +60,7 @@ pub struct Find {
     pub text: String,
     pub sources: Vec<Source>,
     pub categories: Vec<Category>,
+    pub statuses: Vec<Status>,
 }
 
 /// A task with what the list needs to know about it.
@@ -83,12 +84,13 @@ impl Entry {
 
 impl Find {
     pub fn is_active(&self) -> bool {
-        !self.text.trim().is_empty() || !self.sources.is_empty() || !self.categories.is_empty()
+        !self.text.trim().is_empty() || !self.sources.is_empty() || !self.categories.is_empty() || !self.statuses.is_empty()
     }
 
     fn matches(&self, e: &Entry, group: &str) -> bool {
         (self.sources.is_empty() || self.sources.contains(&e.source))
             && (self.categories.is_empty() || self.categories.contains(&e.category))
+            && (self.statuses.is_empty() || self.statuses.contains(&e.task.status))
             && self.has_words(e, group)
     }
 
@@ -144,7 +146,6 @@ pub fn pick(all: Vec<Entry>, find: &Find, sort: Sort, away: bool, groups: &[crat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Status;
 
     const NOW: i64 = 2_000_000_000;
 
@@ -197,6 +198,19 @@ mod tests {
         assert_eq!(ids(&s, &reviews, Sort::Urgent, false), [2]);
         s.group_item("none", "k", "Uploads", "s").unwrap();
         assert_eq!(ids(&s, &Find { text: "price".into(), ..from(&[Source::GitHub]) }, Sort::Urgent, false), [0i64; 0]);
+    }
+
+    #[test]
+    fn finds_what_is_in_progress() {
+        let mut s = store();
+        s.set_status(2, Status::InProgress, NOW).unwrap();
+        s.set_status(3, Status::InProgress, NOW).unwrap();
+        s.set_status(4, Status::Waiting, NOW).unwrap();
+        s.snooze(3, NOW + 1000).unwrap();
+        let going = Find { statuses: vec![Status::InProgress], ..Find::default() };
+        assert!(going.is_active());
+        assert_eq!(ids(&s, &going, Sort::Oldest, false), [2, 3]);
+        assert_eq!(ids(&s, &Find { sources: vec![Source::Atlassian], ..going }, Sort::Oldest, false), [2]);
     }
 
     #[test]
