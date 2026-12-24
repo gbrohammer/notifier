@@ -1,4 +1,4 @@
-//! What "Done" means to the service behind a task. Each service decides for itself: it can do
+//! What "Done" and "Start" mean to the service behind a task. Each service decides for itself: it can do
 //! something quietly afterwards, or ask the user first. The window shows any question that is
 //! described here, so a new service needs no window code of its own.
 
@@ -9,9 +9,17 @@ use crate::model::{Link, Status, Task};
 use crate::store::Store;
 use anyhow::{Context, Result, ensure};
 
-/// Asked before a task is marked as done.
+/// What the user is about to do with a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Start,
+    Done,
+}
+
+/// Asked before a task is started or marked as done.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Form {
+    pub step: Step,
     pub title: String,
     pub choices: Vec<Choice>,
 }
@@ -19,8 +27,10 @@ pub struct Form {
 /// One way to finish, such as "Resolve" or "Reassign".
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
-    pub id: &'static str,
-    pub label: &'static str,
+    pub id: String,
+    pub label: String,
+    /// What it will do, when the label does not say it all.
+    pub note: String,
     pub comment: Comment,
     /// Something to choose as well, such as a colleague: its name, and the id and label of each.
     pub pick: Option<(&'static str, Vec<(String, String)>)>,
@@ -68,6 +78,17 @@ pub trait Provider: Sync {
         Ok(())
     }
 
+    /// What to ask before the task is started. None only starts it here. Has to answer at once,
+    /// so from what is known already.
+    fn start_form(&self, _store: &Store, _task: i64, _link: &Link) -> Result<Option<Form>> {
+        Ok(None)
+    }
+
+    /// Carry out the answer. The task is not started when this fails.
+    fn start(&self, _store: &mut Store, _task: i64, _link: &Link, _answer: &Answer, _now: i64) -> Result<()> {
+        Ok(())
+    }
+
     /// Runs in the background once the task is done, and again later if it fails.
     fn after(&self, _store: &Store, _config: &Config, _task: i64, _link: &Link) -> Result<()> {
         Ok(())
@@ -95,10 +116,11 @@ impl Provider for Demo {
     fn form(&self, _: &Store, _: &Config, _: &Link) -> Result<Option<Form>> {
         let people = [("1", "Robin Example"), ("2", "Sam Example")].map(|(a, b)| (a.to_string(), b.to_string())).to_vec();
         Ok(Some(Form {
+            step: Step::Done,
             title: "Finish this incident".into(),
             choices: vec![
-                Choice { id: "resolve", label: "Resolve", comment: Comment::Optional, pick: None },
-                Choice { id: "reassign", label: "Reassign", comment: Comment::Required, pick: Some(("Person", people)) },
+                Choice { id: "resolve".into(), label: "Resolve".into(), note: String::new(), comment: Comment::Optional, pick: None },
+                Choice { id: "reassign".into(), label: "Reassign".into(), note: String::new(), comment: Comment::Required, pick: Some(("Person", people)) },
             ],
         }))
     }
@@ -133,6 +155,32 @@ pub fn finish(providers: &[&dyn Provider], store: &mut Store, config: &Config, t
         }
     }
     store.set_status(task, Status::Done, now)
+}
+
+/// The first question that a service has before this task is started.
+pub fn start_form(providers: &[&dyn Provider], store: &Store, task: i64) -> Result<Option<Form>> {
+    for link in store.links(task)? {
+        for p in providers.iter().filter(|p| p.owns(&link)) {
+            if let Some(form) = p.start_form(store, task, &link)? {
+                return Ok(Some(form));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Carry out the answer at the service that asked, then start the task.
+pub fn start(providers: &[&dyn Provider], store: &mut Store, task: i64, answer: &Answer, now: i64) -> Result<Task> {
+    'asked: for link in store.links(task)? {
+        for p in providers.iter().filter(|p| p.owns(&link)) {
+            if let Some(form) = p.start_form(store, task, &link)? {
+                form.check(answer)?;
+                p.start(store, task, &link, answer, now)?;
+                break 'asked;
+            }
+        }
+    }
+    store.set_status(task, Status::InProgress, now)
 }
 
 /// Handle the tasks that were marked as done since the last time. One that fails is tried again
@@ -172,10 +220,11 @@ mod tests {
         fn form(&self, _: &Store, _: &Config, _: &Link) -> Result<Option<Form>> {
             let people = vec![("U1".to_string(), "Sam".to_string())];
             Ok(Some(Form {
+                step: Step::Done,
                 title: "Finish the incident".into(),
                 choices: vec![
-                    Choice { id: "resolve", label: "Resolve", comment: Comment::Required, pick: None },
-                    Choice { id: "reassign", label: "Reassign", comment: Comment::Optional, pick: Some(("Person", people)) },
+                    Choice { id: "resolve".into(), label: "Resolve".into(), note: String::new(), comment: Comment::Required, pick: None },
+                    Choice { id: "reassign".into(), label: "Reassign".into(), note: String::new(), comment: Comment::Optional, pick: Some(("Person", people)) },
                 ],
             }))
         }

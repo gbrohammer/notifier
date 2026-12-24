@@ -14,6 +14,8 @@ export struct TaskRow {
     group: bool,
     /// The user's own words, and the conversation after it.
     said: string, talk: [TalkRow], question: string, looking: bool,
+    /// Why the status of its ticket looks wrong.
+    flag: string,
     /// Shown above the row, for the first of its kind.
     section: string,
     /// Done or snoozed.
@@ -32,7 +34,7 @@ export struct ToolRow {
 }
 
 /// One way to finish a task, see done.rs.
-export struct DoneChoice { label: string, needs-comment: bool, takes-comment: bool, pick: string }
+export struct DoneChoice { label: string, note: string, needs-comment: bool, takes-comment: bool, pick: string }
 export struct ServiceRow { id: string, name: string, on: bool }
 export struct GroupedRow { name: string, service: string, on: bool }
 /// A filter in the list, by its place among all of its kind.
@@ -274,13 +276,25 @@ component Task inherits Rectangle {
                 if root.t.said != "": Text { text: "“" + root.t.said + "”"; font-size: 13px; color: Look.ink; wrap: word-wrap; min-width: 0px; }
                 for l in root.t.talk: Text { text: (l.you ? "You: " : "Claude: ") + l.text; font-size: 13px; color: l.you ? Look.ink : Look.soft; wrap: word-wrap; min-width: 0px; }
             }
+            if root.t.flag != "": Rectangle {
+                background: Look.ground; border-width: 1px; border-color: Look.blue; border-radius: 6px;
+                VerticalLayout {
+                    padding: 12px; spacing: 10px;
+                    Text { text: root.t.flag; font-size: 13px; color: Look.ink; wrap: word-wrap; min-width: 0px; }
+                    HorizontalLayout {
+                        spacing: 8px; alignment: start;
+                        if root.t.page != "": Btn { label: "Open ticket"; clicked => { root.visit(root.t.page); } }
+                        Btn { label: "Dismiss"; clicked => { root.act("dismiss"); } }
+                    }
+                }
+            }
             if root.t.looking: Text { text: "Claude is looking into it…"; font-size: 13px; color: Look.soft; }
             if root.t.question != "": Text { text: root.t.question; font-size: 14px; font-weight: 600; color: Look.blue; wrap: word-wrap; min-width: 0px; }
             if !root.t.done: HorizontalLayout {
                 spacing: 8px;
                 LineEdit {
                     horizontal-stretch: 1; height: 40px; font-size: 13px; text <=> root.draft;
-                    placeholder-text: root.t.question != "" ? "Your answer" : "Add context";
+                    placeholder-text: root.t.question != "" ? "Your answer" : root.t.flag != "" ? "Or tell Claude why it is right" : "Add context";
                     accepted => { root.tell(); }
                 }
                 if root.t.question != "" || root.draft != "": Btn { label: root.t.question != "" ? "Answer" : "Add"; primary: root.draft != ""; clicked => { root.tell(); } }
@@ -440,10 +454,11 @@ component DoneDialog inherits Rectangle {
             padding: 20px; spacing: 12px;
             Text { text: root.title; font-size: 18px; font-weight: 700; color: Look.ink; wrap: word-wrap; min-width: 0px; }
             Text { text: root.task; font-size: 13px; color: Look.soft; wrap: word-wrap; min-width: 0px; }
-            if root.choices.length > 1: HorizontalLayout {
-                spacing: 6px; alignment: start;
+            if root.choices.length > 1: FlexboxLayout {
+                spacing: 6px;
                 for c[i] in root.choices: Btn { label: c.label; primary: i == root.chosen; clicked => { root.chosen = i; root.picked = -1; root.search(i, ""); } }
             }
+            if root.now.note != "": Text { text: root.now.note; font-size: 14px; color: Look.ink; wrap: word-wrap; min-width: 0px; }
             if root.now.pick != "": VerticalLayout {
                 spacing: 6px;
                 Text { text: root.now.pick; font-size: 13px; font-weight: 600; color: Look.ink; }
@@ -467,7 +482,7 @@ component DoneDialog inherits Rectangle {
                 }
             }
             VerticalLayout {
-                visible: root.now.takes-comment; spacing: 6px;
+                visible: root.now.takes-comment; height: self.visible ? self.preferred-height : 0px; spacing: 6px;
                 Text { text: root.now.needs-comment ? "Comment" : "Comment (optional)"; font-size: 13px; font-weight: 600; color: Look.ink; }
                 comment := TextEdit { height: 96px; font-size: 13px; wrap: word-wrap; min-width: 0px; enabled: !root.busy; }
             }
@@ -612,6 +627,8 @@ export component Main inherits Window {
     callback set-stage(string, string, int);
     in property <bool> ai-intake;
     callback set-ai-intake(bool);
+    in property <bool> ai-check;
+    callback set-ai-check(bool);
     in property <bool> ai-notes;
     callback set-ai-notes(bool);
     in property <bool> ai-groups;
@@ -843,6 +860,10 @@ export component Main inherits Window {
                         if root.section == 1: SwitchCard {
                             title: "Look after tasks you add"; text: "Claude writes a clear heading, links the pull request or issue it is about, and asks when something is unclear. What you type is sent to it.";
                             on: root.ai-intake; changed-to(on) => { root.set-ai-intake(on); }
+                        }
+                        if root.section == 1: SwitchCard {
+                            title: "Point out tickets with a wrong status"; text: "Claude compares your Jira tickets with their pull requests and branches on GitHub, only when something changed. Titles, states and the last comments are sent to it. Nothing in Jira is changed.";
+                            on: root.ai-check; changed-to(on) => { root.set-ai-check(on); }
                         }
                         if root.section == 1: SwitchCard {
                             title: "Sum up done and snoozed tasks"; text: "Claude writes how a task ended or what it waits for. Its title, reviews and last comments are sent to it.";

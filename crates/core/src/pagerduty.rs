@@ -1,7 +1,7 @@
 //! PagerDuty, with the personal API key that everyone can make in their own profile. The key
 //! is kept in the password store of the system.
 
-use crate::done::{Answer, Choice, Comment, Form, Provider};
+use crate::done::{Answer, Choice, Comment, Form, Provider, Step};
 use crate::config::Config;
 use crate::github::Item;
 use crate::model::{Event, Kind, Link};
@@ -257,15 +257,15 @@ impl Provider for Incidents {
         if store.tool_is_off(Tool::PagerDuty)? || !store.open_items("pd:")?.contains(&format!("pd:{}", link.reference)) {
             return Ok(None);
         }
-        let mut choices = vec![Choice { id: "resolve", label: "Resolve", comment: Comment::Optional, pick: None }];
+        let mut choices = vec![Choice { id: "resolve".into(), label: "Resolve".into(), note: String::new(), comment: Comment::Optional, pick: None }];
         let people = names(store, "users")?.all;
         if !people.is_empty() {
-            choices.push(Choice { id: "reassign", label: "Reassign", comment: Comment::Optional, pick: Some(("Person", people)) });
+            choices.push(Choice { id: "reassign".into(), label: "Reassign".into(), note: String::new(), comment: Comment::Optional, pick: Some(("Person", people)) });
         }
         // The safe choice comes first when the incident is someone else's.
         let mine = store.state("pagerduty_mine")?.unwrap_or_default().split(',').any(|id| id == link.reference);
-        choices.insert(if mine { choices.len() } else { 0 }, Choice { id: "hide", label: "Only hide it here", comment: Comment::None, pick: None });
-        Ok(Some(Form { title: "Finish this incident in PagerDuty".into(), choices }))
+        choices.insert(if mine { choices.len() } else { 0 }, Choice { id: "hide".into(), label: "Only hide it here".into(), note: String::new(), comment: Comment::None, pick: None });
+        Ok(Some(Form { step: Step::Done, title: "Finish this incident in PagerDuty".into(), choices }))
     }
 
     fn finish(&self, store: &Store, _: &Config, link: &Link, answer: &Answer) -> Result<()> {
@@ -393,8 +393,8 @@ mod tests {
             store.apply(&i.item(), false, &[i.event()], &[], false, 5).unwrap();
         }
         store.set_state("pagerduty_mine", "P1").unwrap();
-        let first = |id| Incidents.form(&store, &config, &link(id)).unwrap().unwrap().choices[0].id;
-        assert_eq!((first("P1"), first("P2")), ("resolve", "hide"));
+        let first = |id| Incidents.form(&store, &config, &link(id)).unwrap().unwrap().choices[0].id.clone();
+        assert_eq!((first("P1"), first("P2")), ("resolve".to_string(), "hide".to_string()));
         // Not connected, so anything that needs PagerDuty would fail.
         assert!(Incidents.finish(&store, &config, &link("P2"), &answer("hide", "", "")).is_ok());
         assert!(Incidents.finish(&store, &config, &link("P2"), &answer("resolve", "", "")).is_err());

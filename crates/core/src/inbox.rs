@@ -3,9 +3,9 @@
 
 use crate::atlassian::{Atlassian, Notice};
 use crate::config::Config;
-use crate::done::Provider;
+use crate::done::{Answer, Choice, Comment, Form, Provider, Step};
 use crate::github::GitHub;
-use crate::model::Link;
+use crate::model::{Link, Status, TicketState};
 use crate::store::Store;
 use crate::tools::Tool;
 use anyhow::Result;
@@ -62,6 +62,34 @@ impl Provider for AtlassianInbox {
         link.kind == "ticket" || link.kind == "page"
     }
 
+    fn start_form(&self, store: &Store, task: i64, link: &Link) -> Result<Option<Form>> {
+        let Some(t) = own_ticket(store, task, link)? else { return Ok(None) };
+        let board = store.boards()?.into_iter().find(|b| t.key.rsplit_once('-').is_some_and(|k| k.0 == b.project));
+        let Some(board) = board.filter(|_| t.stage.task_status() != Status::InProgress) else { return Ok(None) };
+        // Teams can have more than one such status, so the one this user has most comes first.
+        let used: Vec<String> = store.tasks()?.into_iter().filter_map(|t| t.ticket).filter(|o| o.key.starts_with(&format!("{}-", board.project))).map(|o| o.status).collect();
+        let mut targets = board.starts();
+        targets.sort_by_key(|s| std::cmp::Reverse(used.iter().filter(|u| *u == s).count()));
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        let choice = |id: &str, label: String, note: String| Choice { id: id.into(), label, note, comment: Comment::None, pick: None };
+        let mut choices: Vec<Choice> = targets
+            .iter()
+            .map(|s| choice(s, format!("Move to {s}"), format!("This moves {} from {} to {s} in Jira, where your team can see it.", t.key, t.status)))
+            .collect();
+        choices.push(choice(ONLY_HERE, "Only start it here".into(), format!("{} stays {} in Jira.", t.key, t.status)));
+        Ok(Some(Form { step: Step::Start, title: format!("Start {}", t.key), choices }))
+    }
+
+    fn start(&self, store: &mut Store, task: i64, link: &Link, answer: &Answer, now: i64) -> Result<()> {
+        if answer.choice == ONLY_HERE {
+            return Ok(());
+        }
+        Atlassian.move_ticket(&link.reference, &answer.choice)?;
+        store.moved_ticket(task, &answer.choice, now)
+    }
+
     fn after(&self, store: &Store, _: &Config, task: i64, link: &Link) -> Result<()> {
         let wanted = Inbox::atlassian(store)?;
         if wanted == Inbox::Leave || store.tool_is_off(Tool::Twg)? {
@@ -83,6 +111,17 @@ impl Provider for AtlassianInbox {
             .collect();
         account.settle(&ids, wanted == Inbox::Remove)
     }
+}
+
+/// Empty is never the name of a status.
+const ONLY_HERE: &str = "";
+
+/// The ticket that the task is for. A pull request only names one.
+fn own_ticket(store: &Store, task: i64, link: &Link) -> Result<Option<TicketState>> {
+    if link.kind != "ticket" || store.tool_is_off(Tool::Twg)? || !store.is_item_of(&format!("jira:{}", link.reference), task)? {
+        return Ok(None);
+    }
+    Ok(store.task(task)?.ticket.filter(|t| t.key == link.reference))
 }
 
 /// What a task from Atlassian is about.
@@ -185,6 +224,49 @@ mod tests {
         // Would fail or go online if it went any further.
         AtlassianInbox.after(&s, &Config::default(), id, &s.links(id).unwrap()[0]).unwrap();
         assert!(!s.is_item_of("jira:AB-1", id).unwrap());
+    }
+
+    #[test]
+    fn starting_a_ticket_says_what_it_does() {
+        use crate::boards::{Board, Meaning, Move, Stage, Workflow};
+        use crate::done::{PROVIDERS, start, start_form};
+        let mut s = Store::in_memory().unwrap();
+        let meaning = |status: &str, stage| Meaning { status: status.into(), stage, sure: true };
+        let to = |to: &str| Move { name: format!("Go {to}"), to: to.into() };
+        let mut ticket = |n: i64, status: &str, stage| {
+            let t = crate::atlassian::Ticket { key: format!("AB-{n}"), url: format!("https://x.net/browse/AB-{n}"), status: status.into(), ..Default::default() };
+            let item = crate::github::Item { node_id: format!("jira:AB-{n}"), key: t.key.clone(), title: "T".into(), url: t.url.clone(), open: true, keep: true, link: Some("ticket"), ..Default::default() };
+            s.apply(&item, false, &[], &[], false, 1).unwrap();
+            s.follow_ticket(&t, stage, None, false, 1).unwrap();
+        };
+        ticket(1, "To Do", Stage::Ready);
+        ticket(2, "In Progress", Stage::Working);
+        assert_eq!(start_form(PROVIDERS, &s, 1).unwrap(), None);
+        s.save_board(&Board {
+            project: "AB".into(),
+            meanings: vec![meaning("To Do", Stage::Ready), meaning("In Dev", Stage::Working), meaning("In Progress", Stage::Working), meaning("Stuck", Stage::Working)],
+            flow: Workflow { statuses: vec![], moves: vec![to("In Dev"), to("In Progress"), to("In Progress"), to("To Do")] },
+            ..Board::default()
+        })
+        .unwrap();
+        let form = start_form(PROVIDERS, &s, 1).unwrap().unwrap();
+        assert_eq!(form.choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Move to In Progress", "Move to In Dev", "Only start it here"]);
+        assert_eq!(form.choices[0].note, "This moves AB-1 from To Do to In Progress in Jira, where your team can see it.");
+        // Going on already, and a review that only names the ticket.
+        assert_eq!(start_form(PROVIDERS, &s, 2).unwrap(), None);
+        let review = s.add_task("Review it", None, 1).unwrap();
+        s.link(review, "ticket", "AB-1", "https://x.net/browse/AB-1").unwrap();
+        assert_eq!(start_form(PROVIDERS, &s, review).unwrap(), None);
+        let answer = |choice: &str| Answer { choice: choice.into(), ..Answer::default() };
+        assert!(start(PROVIDERS, &mut s, 1, &answer("Stuck"), 2).is_err());
+        assert_eq!(s.task(1).unwrap().status, Status::Todo);
+        start(PROVIDERS, &mut s, 1, &answer(ONLY_HERE), 2).unwrap();
+        let t = s.task(1).unwrap();
+        assert_eq!((t.status, t.ticket.unwrap().status.as_str()), (Status::InProgress, "To Do"));
+        // After a move, the next check has no news.
+        s.moved_ticket(1, "In Progress", 3).unwrap();
+        let moved = crate::atlassian::Ticket { key: "AB-1".into(), status: "In Progress".into(), ..Default::default() };
+        assert!(s.follow_ticket(&moved, Stage::Working, None, false, 4).unwrap().is_empty());
     }
 
     /// Changes nothing: it lists what would go for the tasks in the database, and tries the

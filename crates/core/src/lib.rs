@@ -4,6 +4,7 @@ pub mod ai;
 pub mod atlassian;
 pub mod autostart;
 pub mod boards;
+pub mod check;
 pub mod config;
 pub mod derive;
 pub mod done;

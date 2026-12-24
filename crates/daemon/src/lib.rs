@@ -10,7 +10,7 @@ mod tray_native;
 mod window;
 
 use anyhow::{Context, Result};
-use notifier_core::{ai, autostart, done, groups, intake, notes, update};
+use notifier_core::{ai, autostart, check, done, groups, intake, notes, update};
 use notifier_core::config::{self, Config};
 use notifier_core::model::{Fresh, Kind};
 use notifier_core::store::Store;
@@ -95,6 +95,7 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
     let mut next_intake = 0;
     let mut next_access = 0;
     let mut next_inbox = 0;
+    let mut next_check = 0;
     // Not at once: at login the network may not be up yet.
     std::thread::Builder::new().stack_size(1 << 20).spawn(|| {
         while let Err(e) = updates() {
@@ -199,6 +200,17 @@ fn work(config: Config, mut store: Store, show: impl Fn(usize, usize, Option<Str
                     };
                     others[0].update(&mut store, &config, state, &format!("{e:#}"));
                 }
+            }
+            store.set_activity("", now)?;
+        }
+        // When GitHub does not answer, its pull requests would seem to be gone.
+        let off = store.tool_is_off(Tool::Gh)?;
+        if (due || now >= next_check && store.check_again()?) && atlassian && claude && (off || failures == 0) && check::enabled(&store)? {
+            next_check = 0;
+            store.set_activity("Checking your tickets", now)?;
+            if let Err(e) = check::update(&mut store, &config, !off, now) {
+                eprintln!("checking tickets: {e:#}");
+                next_check = now + 300;
             }
             store.set_activity("", now)?;
         }
@@ -443,6 +455,7 @@ fn show_each(news: Vec<Fresh>, toast: bool) {
             Kind::ChangesRequested => "Changes requested",
             Kind::Approved => "Approved",
             Kind::Comment | Kind::BotComment => "New comment",
+            Kind::Outdated => "A ticket looks out of date",
             Kind::Moved => "Ticket moved",
             Kind::Blocked => "Merge blocked",
             Kind::Created => "New task",
@@ -477,6 +490,7 @@ fn counts(kinds: impl Iterator<Item = Kind>) -> String {
             Kind::Approved => "approval",
             Kind::Comment => "comment",
             Kind::BotComment => "bot comment",
+            Kind::Outdated => "outdated ticket",
             Kind::Moved => "moved ticket",
             Kind::Created => "new task",
             Kind::Closed => "finished task",

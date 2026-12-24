@@ -2,6 +2,12 @@
 
 Each version needs a section here. The pipeline shows it on the GitHub release, and the app links to it after an update.
 
+## 0.1.5
+
+- Tickets of the current sprint that are still to do have their own group, one for each board.
+- Claude points out tickets whose status no longer fits their pull requests and branches. You can dismiss it, or write why the status is right. It is only asked when something changed, and you can switch it off under Settings > General.
+- Start on a ticket can move it in Jira as well. It tells you what will change and asks first.
+
 ## 0.1.4
 
 - Search and filter all tasks, snoozed and done ones as well, with the magnifier or Ctrl+F. Filter by where a task comes from and by type, and sort by urgency or age.

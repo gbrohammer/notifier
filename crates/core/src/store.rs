@@ -3,6 +3,7 @@ use crate::github::Item;
 use crate::model::*;
 use crate::atlassian::Ticket;
 use crate::boards::{Board, Stage};
+use crate::check::Flag;
 use crate::github::Hit;
 use crate::groups::{Group, Proposal};
 use crate::tools::{Access, Tool, ToolState};
@@ -163,6 +164,10 @@ pub struct Took {
 
 pub struct Store {
     db: Connection,
+}
+
+fn unflag(tx: &Transaction, task: i64) -> rusqlite::Result<usize> {
+    tx.execute("DELETE FROM events WHERE task_id = ?1 AND kind = 'outdated' AND resolved = 0", [task])
 }
 
 fn read_task(r: &Row) -> rusqlite::Result<Task> {
@@ -610,7 +615,7 @@ impl Store {
             tx.execute("UPDATE events SET read = 1 WHERE task_id = ?1", [id])?;
             // Mentions and requested changes are dealt with. States clear when GitHub says so.
             tx.execute(
-                "UPDATE events SET resolved = 1 WHERE task_id = ?1 AND kind IN ('question', 'mention', 'changes_requested')",
+                "UPDATE events SET resolved = 1 WHERE task_id = ?1 AND kind IN ('question', 'mention', 'changes_requested', 'outdated')",
                 [id],
             )?;
             // With the time up to which the user could know what happened in Atlassian.
@@ -718,11 +723,26 @@ impl Store {
                  ON CONFLICT DO NOTHING",
                 params![format!("moved:{}:{}:{}", t.key, t.status, t.updated), id, format!("jira:{}", t.key), text, t.url, now],
             )?;
+            // What was wrong with the old status says nothing about the new one.
+            unflag(&tx, id)?;
             tx.execute("UPDATE tasks SET snoozed_until = NULL WHERE id = ?1 AND snoozed_until = ?2", params![id, UNTIL_CHANGE])?;
             fresh.push(Fresh { task_id: id, task_title: old.title, kind: Kind::Moved, text, url: t.url.clone() });
         }
         tx.commit()?;
         Ok(fresh)
+    }
+
+    /// The user moved the ticket of a task from here, so it is no news later.
+    pub fn moved_ticket(&mut self, task: i64, status: &str, now: i64) -> Result<()> {
+        let key = self.task(task)?.ticket.context("the task has no ticket")?.key;
+        let board = self.boards()?.into_iter().find(|b| key.rsplit_once('-').is_some_and(|k| k.0 == b.project));
+        let stage = board.and_then(|b| b.stage(status)).unwrap_or(Stage::Working);
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE tasks SET ticket_status = ?2, ticket_stage = ?3 WHERE id = ?1", params![task, status, stage.as_str()])?;
+        unflag(&tx, task)?;
+        set_status(&tx, task, stage.task_status(), true, now)?;
+        tx.commit()?;
+        self.leave_fixed(&format!("jira:{key}"), crate::sync::SPRINT, None)
     }
 
     /// Tickets named in a pull request get their address, when they are from a known project.
@@ -742,6 +762,7 @@ impl Store {
             .query_row("SELECT id FROM tasks WHERE ticket_key = ?1 AND status <> 'done'", [key], |r| r.get(0))
             .optional()?;
         if let Some(id) = id {
+            unflag(&tx, id)?;
             tx.execute("UPDATE tasks SET ticket_key = NULL, ticket_status = NULL, ticket_stage = NULL, sprint_end = NULL WHERE id = ?1", [id])?;
             let asked: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ?1 AND kind = 'mention' AND resolved = 0)",
@@ -755,6 +776,71 @@ impl Store {
         Ok(tx.commit()?)
     }
 
+    // --- tickets with a status that looks wrong, see [`crate::check`]
+
+    /// Open tasks for tickets.
+    pub fn ticket_tasks(&self, now: i64) -> Result<Vec<Task>> {
+        let open = |t: &Task| t.ticket.is_some() && t.status != Status::Done && t.snoozed_until.is_none_or(|u| u <= now);
+        Ok(self.tasks()?.into_iter().filter(open).collect())
+    }
+
+    /// What is wrong, unless the user dismissed it.
+    pub fn flag(&self, task: i64) -> Result<Option<String>> {
+        let sql = "SELECT text FROM events WHERE task_id = ?1 AND kind = 'outdated' AND resolved = 0 ORDER BY id DESC LIMIT 1";
+        Ok(self.db.query_row(sql, [task], |r| r.get(0)).optional()?)
+    }
+
+    /// Save the outcome of a check. `seen` is the last thing the user had said by then; false
+    /// if there is more now, so that it has to be checked again. The same problem is not
+    /// brought up again after the user dismissed it.
+    pub fn set_flag(&mut self, task: i64, flag: Option<&Flag>, seen: i64, now: i64) -> Result<bool> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let last: i64 = tx.query_row("SELECT coalesce(max(id), 0) FROM talk WHERE task_id = ?1", [task], |r| r.get(0))?;
+        if last != seen {
+            return Ok(false);
+        }
+        let key = flag.map(|f| format!("outdated:{}:{}:{}", f.ticket, f.status, f.better)).unwrap_or_default();
+        tx.execute("DELETE FROM events WHERE task_id = ?1 AND kind = 'outdated' AND resolved = 0 AND key <> ?2", params![task, key])?;
+        if let Some(f) = flag {
+            tx.execute(
+                "INSERT INTO events (key, task_id, item, kind, text, url, at, seen_at)
+                 SELECT ?1, id, '', 'outdated', ?3, '', ?4, ?4 FROM tasks WHERE id = ?2 AND status <> 'done'
+                 ON CONFLICT (key) DO UPDATE SET text = ?3 WHERE resolved = 0",
+                params![key, task, f.text(), now],
+            )?;
+        }
+        tx.execute("UPDATE tasks SET looking = 0 WHERE id = ?1 AND looking = 1", [task])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The user says that the status is right.
+    pub fn dismiss_flag(&self, task: i64) -> Result<()> {
+        self.db.execute("UPDATE events SET resolved = 1, read = 1 WHERE task_id = ?1 AND kind = 'outdated'", [task])?;
+        self.stop_looking(task)
+    }
+
+    /// Did the user say something about a status that looks wrong?
+    pub fn check_again(&self) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM tasks JOIN events ON task_id = tasks.id
+                   WHERE looking = 1 AND status <> 'done' AND kind = 'outdated' AND resolved = 0)";
+        Ok(self.db.query_row(sql, [], |r| r.get(0))?)
+    }
+
+    /// Nothing changed, so what was found before still holds.
+    pub fn stop_checking(&self, task: i64) -> Result<()> {
+        if self.flag(task)?.is_some() { self.stop_looking(task) } else { Ok(()) }
+    }
+
+    /// Forget what was found, but not what the user dismissed.
+    pub fn forget_checks(&mut self) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("UPDATE tasks SET looking = 0 WHERE id IN (SELECT task_id FROM events WHERE kind = 'outdated' AND resolved = 0)", [])?;
+        tx.execute("DELETE FROM events WHERE kind = 'outdated' AND resolved = 0", [])?;
+        tx.execute("DELETE FROM sync_state WHERE name LIKE 'checked:%' OR name LIKE 'remarks:%'", [])?;
+        Ok(tx.commit()?)
+    }
+
     // --- tasks that the user typed
 
     /// The oldest task to look at, with what was typed. Not from more than a day ago, for
@@ -764,7 +850,8 @@ impl Store {
             .db
             .query_row(
                 "SELECT id, coalesce(typed, title) FROM tasks
-                 WHERE looking = 1 AND status <> 'done' AND updated_at > ?1 ORDER BY updated_at LIMIT 1",
+                 WHERE looking = 1 AND status <> 'done' AND updated_at > ?1
+                 AND NOT EXISTS (SELECT 1 FROM events WHERE task_id = tasks.id AND kind = 'outdated' AND resolved = 0) ORDER BY updated_at LIMIT 1",
                 [now - 86400],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -940,6 +1027,13 @@ impl Store {
         Ok(self.db.prepare(FIXED)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
     }
 
+    pub fn fixed_groups_like(&self, prefix: &str) -> Result<Vec<i64>> {
+        let mut q = self.db.prepare(
+            "SELECT CAST(value AS INTEGER) FROM sync_state WHERE substr(name, 1, length('group:' || ?1)) = 'group:' || ?1",
+        )?;
+        Ok(q.query_map([prefix], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
     pub fn fixed_group(&self, key: &str) -> Result<Option<i64>> {
         Ok(self.state(&format!("group:{key}"))?.and_then(|v| v.parse().ok()))
     }
@@ -950,6 +1044,17 @@ impl Store {
             "UPDATE tasks SET group_id = NULL WHERE id = (SELECT task_id FROM items WHERE node_id = ?1)
              AND group_id = (SELECT CAST(value AS INTEGER) FROM sync_state WHERE name = 'group:' || ?2)",
             [node_id, key],
+        )?;
+        Ok(())
+    }
+
+    /// Take the task of an item out of the groups whose key starts like this, except one.
+    pub fn leave_fixed(&self, node_id: &str, prefix: &str, except: Option<&str>) -> Result<()> {
+        self.db.execute(
+            "UPDATE tasks SET group_id = NULL WHERE id = (SELECT task_id FROM items WHERE node_id = ?1)
+             AND group_id IN (SELECT CAST(value AS INTEGER) FROM sync_state
+                              WHERE substr(name, 1, length('group:' || ?2)) = 'group:' || ?2 AND name <> 'group:' || ?3)",
+            [node_id, prefix, except.unwrap_or_default()],
         )?;
         Ok(())
     }
@@ -1165,6 +1270,45 @@ mod tests {
 
     fn status(s: &Store) -> Status {
         s.tasks().unwrap()[0].status
+    }
+
+    #[test]
+    fn a_wrong_status_is_flagged_until_dismissed_or_moved() {
+        let mut s = Store::in_memory().unwrap();
+        let mut t = Ticket { key: "AB-1".into(), status: "To Do".into(), summary: "Sync".into(), ..Ticket::default() };
+        let item = Item { node_id: "jira:AB-1".into(), key: "AB-1".into(), title: "Sync".into(), open: true, keep: true, link: Some("ticket"), ..Item::default() };
+        s.apply(&item, false, &[], &[], false, 1).unwrap();
+        s.follow_ticket(&t, Stage::Ready, None, false, 1).unwrap();
+        let flag = |better: &str| Flag { ticket: "AB-1".into(), status: "To Do".into(), better: better.into(), reason: "It was merged.".into() };
+        let (a, b) = (flag("In Test"), flag("In Progress"));
+        assert!(s.set_flag(1, Some(&a), 0, 2).unwrap());
+        assert_eq!(s.count_needing_you(3).unwrap(), 1);
+        // A round of Jira does not close it, and another finding replaces it.
+        s.apply(&item, false, &[], &[], false, 3).unwrap();
+        assert!(s.flag(1).unwrap().unwrap().contains("In Test"));
+        s.set_flag(1, Some(&b), 0, 4).unwrap();
+        assert!(s.flag(1).unwrap().unwrap().contains("In Progress"));
+        // What the user says goes to the check, not to the search for links.
+        s.tell(1, "Only a part of it", 5).unwrap();
+        assert!(s.check_again().unwrap() && s.next_intake(6).unwrap().is_none());
+        assert!(!s.set_flag(1, None, 0, 6).unwrap());
+        let seen = s.talk(1).unwrap().last().unwrap().id;
+        assert!(s.set_flag(1, None, seen, 6).unwrap());
+        assert!(s.flag(1).unwrap().is_none() && !s.check_again().unwrap() && !s.task(1).unwrap().looking);
+        // Dismissed once, it stays away, but something else may come up.
+        s.set_flag(1, Some(&a), seen, 7).unwrap();
+        s.dismiss_flag(1).unwrap();
+        s.set_flag(1, Some(&a), seen, 8).unwrap();
+        assert_eq!(s.flag(1).unwrap(), None);
+        s.set_flag(1, Some(&b), seen, 9).unwrap();
+        assert!(s.flag(1).unwrap().is_some());
+        t.status = "In Progress".into();
+        s.follow_ticket(&t, Stage::Working, None, false, 10).unwrap();
+        assert_eq!(s.flag(1).unwrap(), None);
+        s.set_flag(1, Some(&a), seen, 11).unwrap();
+        s.forget_checks().unwrap();
+        s.set_flag(1, Some(&a), seen, 12).unwrap();
+        assert_eq!(s.flag(1).unwrap(), None);
     }
 
     #[test]

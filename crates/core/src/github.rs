@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::tickets::find_keys;
 use crate::tools;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -119,6 +120,45 @@ pub struct Hit {
     /// The day of the last change.
     pub updated_at: String,
 }
+
+/// A pull request that names a ticket.
+#[derive(Debug, Clone, Default)]
+pub struct Pull {
+    pub key: String,
+    pub title: String,
+    pub branch: String,
+    /// OPEN, MERGED or CLOSED.
+    pub state: String,
+    pub draft: bool,
+    pub merged_at: i64,
+    /// The branch it goes into, and the main branch of its repository.
+    pub base: String,
+    pub main: String,
+    pub decision: String,
+    pub last_commit: i64,
+    /// The tickets it names anywhere.
+    pub names: Vec<String>,
+}
+
+impl Pull {
+    /// Named in the title or the branch, so not only in passing.
+    pub fn for_ticket(&self, key: &str) -> bool {
+        let project = key.split('-').next().unwrap_or_default().to_string();
+        find_keys(&format!("{} {}", self.title, self.branch), &[project]).iter().any(|k| k == key)
+    }
+}
+
+/// A branch that is named after a ticket.
+#[derive(Debug, Clone, Default)]
+pub struct Branch {
+    pub repo: String,
+    pub name: String,
+    pub last_commit: i64,
+    pub names: Vec<String>,
+}
+
+/// Repositories to look for branches in, the most used ones first.
+const BRANCH_REPOS: usize = 15;
 
 const HIT: &str = "fragment H on Node { __typename
   ... on Issue { id number title url state updatedAt author { login } repository { nameWithOwner } }
@@ -286,6 +326,86 @@ impl GitHub<'_> {
     }
 
     /// Read full details. Items the user can no longer see are left out.
+    /// Pull requests that name these tickets, from the owners of these repositories, and the
+    /// linked ones by repository and number.
+    pub fn pulls(&self, tickets: &[String], repos: &[String], linked: &[(String, i64)]) -> Result<Vec<Pull>> {
+        let mut owners: Vec<&str> = repos.iter().filter_map(|r| r.split_once('/')).map(|r| r.0).collect();
+        owners.sort();
+        owners.dedup();
+        let scope = owners.iter().take(10).map(|o| format!("user:{o}")).collect::<Vec<_>>().join(" ");
+        let (mut params, mut fields, mut vars) = (String::new(), String::new(), json!({}));
+        for (i, t) in tickets.iter().enumerate().filter(|_| !scope.is_empty()) {
+            params += &format!("$q{i}: String! ");
+            fields += &format!("s{i}: search(query: $q{i}, type: ISSUE, first: 10) {{ nodes {{ ...P }} }} ");
+            vars[format!("q{i}")] = json!(format!("\"{t}\" is:pr {scope} sort:updated-desc"));
+        }
+        for (i, (repo, number)) in linked.iter().enumerate() {
+            let (owner, name) = repo.split_once('/').unwrap_or_default();
+            params += &format!("$o{i}: String! $n{i}: String! ");
+            fields += &format!("l{i}: repository(owner: $o{i}, name: $n{i}) {{ pullRequest(number: {number}) {{ ...P }} }} ");
+            vars[format!("o{i}")] = json!(owner);
+            vars[format!("n{i}")] = json!(name);
+        }
+        if fields.is_empty() {
+            return Ok(vec![]);
+        }
+        let data = self.graphql(
+            &format!(
+                "query({params}) {{ {fields} }} fragment P on PullRequest {{ number title body state isDraft mergedAt headRefName \
+                 baseRefName reviewDecision repository {{ nameWithOwner defaultBranchRef {{ name }} }} \
+                 commits(last: 1) {{ nodes {{ commit {{ committedDate }} }} }} }}"
+            ),
+            vars,
+        )?;
+        let projects = projects(tickets);
+        let mut out: Vec<Pull> = vec![];
+        for v in data.as_object().into_iter().flat_map(|d| d.values()).flat_map(|v| items(&v["nodes"]).chain(items_one(&v["pullRequest"]))) {
+            let p = pull(v, &projects);
+            if !out.iter().any(|o| o.key == p.key) {
+                out.push(p);
+            }
+        }
+        // The same facts have to look the same every time.
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
+    }
+
+    /// Branches on GitHub that are named after these tickets.
+    pub fn branches(&self, tickets: &[String], repos: &[String]) -> Result<Vec<Branch>> {
+        if tickets.is_empty() || repos.is_empty() {
+            return Ok(vec![]);
+        }
+        let (mut params, mut fields, mut vars) = (String::new(), String::new(), json!({}));
+        let mut refs = String::new();
+        for (i, t) in tickets.iter().enumerate() {
+            params += &format!("$t{i}: String! ");
+            refs += &format!("b{i}: refs(refPrefix: \"refs/heads/\", query: $t{i}, first: 5) {{ nodes {{ name target {{ ... on Commit {{ committedDate }} }} }} }} ");
+            vars[format!("t{i}")] = json!(t);
+        }
+        for (i, repo) in repos.iter().take(BRANCH_REPOS).enumerate() {
+            let (owner, name) = repo.split_once('/').unwrap_or_default();
+            params += &format!("$o{i}: String! $n{i}: String! ");
+            fields += &format!("r{i}: repository(owner: $o{i}, name: $n{i}) {{ nameWithOwner {refs} }} ");
+            vars[format!("o{i}")] = json!(owner);
+            vars[format!("n{i}")] = json!(name);
+        }
+        let data = self.graphql(&format!("query({params}) {{ {fields} }}"), vars)?;
+        let projects = projects(tickets);
+        let mut out: Vec<Branch> = vec![];
+        for r in data.as_object().into_iter().flat_map(|d| d.values()) {
+            let repo = text(&r["nameWithOwner"]);
+            for b in (0..tickets.len()).flat_map(|i| items(&r[format!("b{i}")]["nodes"])) {
+                let name = text(&b["name"]);
+                let names: Vec<String> = find_keys(&name, &projects).into_iter().filter(|k| tickets.contains(k)).collect();
+                if !names.is_empty() && !out.iter().any(|o| o.repo == repo && o.name == name) {
+                    out.push(Branch { repo: repo.clone(), name, last_commit: seconds(&b["target"]["committedDate"]), names });
+                }
+            }
+        }
+        out.sort_by(|a, b| (&a.repo, &a.name).cmp(&(&b.repo, &b.name)));
+        Ok(out)
+    }
+
     pub fn details(&self, ids: &[String]) -> Result<Vec<Item>> {
         let mut out = vec![];
         for part in ids.chunks(DETAILS_PER_CALL) {
@@ -344,6 +464,31 @@ fn text(v: &Value) -> String {
 
 fn items(v: &Value) -> impl Iterator<Item = &Value> + Clone {
     v.as_array().into_iter().flatten().filter(|n| !n.is_null())
+}
+
+/// So that ticket keys in lower case are found as well.
+fn projects(tickets: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = tickets.iter().filter_map(|t| t.rsplit_once('-')).map(|t| t.0.to_string()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn pull(v: &Value, projects: &[String]) -> Pull {
+    let (title, branch) = (text(&v["title"]), text(&v["headRefName"]));
+    Pull {
+        key: format!("{}#{}", text(&v["repository"]["nameWithOwner"]), v["number"]),
+        names: find_keys(&format!("{title} {branch} {}", text(&v["body"])), projects),
+        title,
+        branch,
+        state: text(&v["state"]),
+        draft: v["isDraft"] == true,
+        merged_at: seconds(&v["mergedAt"]),
+        base: text(&v["baseRefName"]),
+        main: text(&v["repository"]["defaultBranchRef"]["name"]),
+        decision: text(&v["reviewDecision"]),
+        last_commit: seconds(&v["commits"]["nodes"][0]["commit"]["committedDate"]),
+    }
 }
 
 fn items_one(v: &Value) -> Vec<&Value> {

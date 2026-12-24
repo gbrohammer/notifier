@@ -114,6 +114,9 @@ pub fn one(store: &Store, id: i64) -> Result<()> {
     for line in store.talk(id)? {
         out += &format!("{} {}\n", if line.kind == "question" { "Claude:" } else { "You:   " }, line.text);
     }
+    if let Some(flag) = store.flag(id)? {
+        out += &format!("{}\n", paint(BOLD, &flag));
+    }
     if t.looking {
         out += "Claude is looking into it.\n";
     }

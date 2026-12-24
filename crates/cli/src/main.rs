@@ -9,7 +9,7 @@ use notifier_core::config::Config;
 use notifier_core::model::{Category, Status};
 use notifier_core::tools::{Access, Tool};
 use notifier_core::store::Store;
-use notifier_core::{done, autostart, groups, intake, notes, now, open_url, sync, tickets, tools, view, when};
+use notifier_core::{autostart, check, done, groups, intake, notes, now, open_url, sync, tickets, tools, view, when};
 use std::process::Command;
 
 /// Your tasks, mentions and reviews in one list.
@@ -169,7 +169,15 @@ fn main() -> Result<()> {
             let due = due.map(|d| format!(", due {}", when::show(d))).unwrap_or_default();
             println!("Added task {id}{due}");
         }
-        Cmd::Start { id } => status(&mut store, id, Status::InProgress)?,
+        Cmd::Start { id } => {
+            if done::start_form(done::PROVIDERS, &store, id)?.is_some() {
+                store.set_state("ask_start", &id.to_string())?;
+                println!("Task {id} has a question first; see the window.");
+                drop(store);
+                return notifier_ui::run(&[]);
+            }
+            status(&mut store, id, Status::InProgress)?;
+        }
         Cmd::Wait { id } => status(&mut store, id, Status::Waiting)?,
         Cmd::Todo { id } => status(&mut store, id, Status::Todo)?,
         Cmd::Done { ids } => {
@@ -240,6 +248,9 @@ fn main() -> Result<()> {
             }
             if jira {
                 new += sync::atlassian(&mut store, &config, claude)?.fresh.len();
+                if claude && check::enabled(&store)? {
+                    check::update(&mut store, &config, true, now())?;
+                }
             }
             println!("{new} new");
             show::list(&store, &Config::load()?, false)?;

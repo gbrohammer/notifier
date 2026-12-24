@@ -75,8 +75,16 @@ branch, open review comments or a rule on the target branch.
 
 Tickets assigned to you become tasks when they are in the active sprint of their team
 or already going on. Tickets on a board without sprints appear once they can be
-started. When a ticket moves, so does its task. Notifier never
-changes a ticket.
+started. When a ticket moves, so does its task. Tickets of the current sprint that nobody
+started are in a group, one for each board.
+
+Start on a ticket asks whether to move it in Jira too, and names the status it will get.
+"Only start it here" leaves Jira alone. Notifier never changes a ticket without asking.
+
+Claude can point out a ticket whose status no longer fits, such as one still in progress
+while its pull request was merged. It goes by the ticket and its last comments, and by the
+pull requests and branches on GitHub that name it. It is only asked again when one of
+these changes. Dismiss what it says, or write why the status is right.
 
 When you mark a task as done, only the notifications about its own ticket or comment are
 dismissed, and only those from before the last check. Finishing a pull request leaves the
@@ -94,6 +102,7 @@ texts it needs, and can neither use tools nor change anything.
   linked. If something is unclear, the task asks you a question. You can also add
   context to any task.
 - Related tasks are grouped. Ungroup takes one out, and it stays out.
+- Tickets with a status that looks wrong are pointed out, see Jira above.
 - Finished and snoozed tasks get one sentence on how they ended or what they wait for.
 
 ## Updates

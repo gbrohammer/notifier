@@ -124,6 +124,11 @@ pub fn day(at: i64) -> String {
     ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%a %-d %b").to_string()
 }
 
+/// The day as `2026-01-31`.
+pub fn date(at: i64) -> String {
+    jiff::Timestamp::from_second(at).map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).date().to_string()).unwrap_or_default()
+}
+
 /// Whole calendar days between two moments, in the local time zone.
 pub fn days_ago(at: i64, now: i64) -> i32 {
     let day = |s| jiff::Timestamp::from_second(s).map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).date());

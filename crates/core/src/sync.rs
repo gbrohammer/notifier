@@ -189,10 +189,10 @@ pub fn atlassian(store: &mut Store, config: &Config, claude: bool) -> Result<Out
     }
 
     let boards = read_boards(store, config, &mine, claude, now)?;
-    let mut in_sprint: Vec<(String, i64)> = vec![];
+    let mut in_sprint: Vec<(String, &boards::Sprint)> = vec![];
     for sprint in boards.iter().flat_map(|b| &b.sprints) {
         let tickets = source.tickets(&format!("assignee = currentUser() AND sprint = {}", sprint.id))?;
-        in_sprint.extend(tickets.into_iter().map(|t| (t.key, sprint.end)));
+        in_sprint.extend(tickets.into_iter().map(|t| (t.key, sprint)));
     }
 
     let tracked = store.tracked_tickets()?;
@@ -201,7 +201,8 @@ pub fn atlassian(store: &mut Store, config: &Config, claude: bool) -> Result<Out
     for t in &mine {
         let Some(board) = boards.iter().find(|b| b.project == t.project) else { continue };
         let Some(stage) = board.stage(&t.status) else { continue };
-        let sprint_end = in_sprint.iter().find(|s| s.0 == t.key).map(|s| s.1);
+        let sprint = in_sprint.iter().find(|s| s.0 == t.key).map(|s| s.1);
+        let sprint_end = sprint.map(|s| s.end);
         let known = tracked.contains(&t.key);
         if !known && !wanted(t, stage, board, sprint_end) {
             continue;
@@ -210,6 +211,7 @@ pub fn atlassian(store: &mut Store, config: &Config, claude: bool) -> Result<Out
         let item = Item { keep: !stage.is_over(), ..page(t) };
         fresh.extend(store.apply(&item, false, &mentions, &[], first, now)?);
         fresh.extend(store.follow_ticket(t, stage, sprint_end, first, now)?);
+        place_in_sprint(store, &item.node_id, stage, sprint)?;
         store.set_state(&format!("seen:{}", t.key), &t.updated)?;
         read.push(&t.key);
     }
@@ -238,6 +240,20 @@ pub fn atlassian(store: &mut Store, config: &Config, claude: bool) -> Result<Out
     }
     store.set_state("atlassian_last_sync", &now.to_string())?;
     Ok(Outcome { first, fresh })
+}
+
+/// Groups of tickets in the current sprint that nobody has started. Each board has its own.
+pub const SPRINT: &str = "sprint:";
+
+fn place_in_sprint(store: &mut Store, node_id: &str, stage: Stage, sprint: Option<&boards::Sprint>) -> Result<()> {
+    let sprint = sprint.filter(|_| stage.task_status() == crate::model::Status::Todo);
+    // The board stays while its sprints follow each other.
+    let key = sprint.map(|s| format!("{SPRINT}{}", s.board));
+    store.leave_fixed(node_id, SPRINT, key.as_deref())?;
+    if let (Some(s), Some(key)) = (sprint, key) {
+        store.group_item(node_id, &key, &format!("To do in {}", s.name), "Tickets of this sprint that are not started.")?;
+    }
+    Ok(())
 }
 
 fn page(t: &Ticket) -> Item {
@@ -284,7 +300,7 @@ fn read_boards(store: &Store, config: &Config, tickets: &[Ticket], claude: bool,
         if let Some(b) = at.map(|i| &known[i]) {
             let complete = own.iter().all(|t| b.stage(&t.status).is_some());
             let sprint_over = b.sprints.iter().any(|s| s.end < now);
-            let retry = claude && !b.read_by_claude;
+            let retry = claude && !b.read_by_claude || b.sprints.iter().any(|s| s.board == 0);
             if complete && !sprint_over && !retry && now - b.read_at < BOARD_AGE {
                 continue;
             }
@@ -364,10 +380,36 @@ mod tests {
     }
 
     #[test]
+    fn every_board_has_a_group_for_its_sprint() {
+        let mut s = Store::in_memory().unwrap();
+        let sprint = |board, name: &str| boards::Sprint { id: board * 10, board, name: name.into(), start: 0, end: 9 };
+        for n in 1..=3 {
+            let t = Ticket { key: format!("AB-{n}"), status: "To Do".into(), ..Ticket::default() };
+            s.apply(&Item { keep: true, ..page(&t) }, false, &[], &[], false, 1).unwrap();
+        }
+        let place = |s: &mut Store, n: i64, stage, sprint: Option<&boards::Sprint>| {
+            place_in_sprint(s, &format!("jira:AB-{n}"), stage, sprint).unwrap();
+            s.task(n).unwrap().group_id
+        };
+        let (a, b) = (sprint(1, "Blue 7"), sprint(2, "Red 3"));
+        let first = place(&mut s, 1, Stage::Ready, Some(&a));
+        assert!(first.is_some() && first == place(&mut s, 2, Stage::Backlog, Some(&a)));
+        let other = place(&mut s, 3, Stage::Ready, Some(&b));
+        assert!(other.is_some() && other != first);
+        // The next sprint of the same board.
+        assert_eq!(place(&mut s, 1, Stage::Ready, Some(&sprint(1, "Blue 8"))), first);
+        assert!(s.groups().unwrap().iter().any(|g| g.name == "To do in Blue 8"));
+        // Moved to another board, started, and taken out of the sprint.
+        assert_eq!(place(&mut s, 1, Stage::Ready, Some(&b)), other);
+        assert_eq!(place(&mut s, 2, Stage::Working, Some(&a)), None);
+        assert_eq!(place(&mut s, 3, Stage::Ready, None), None);
+    }
+
+    #[test]
     fn only_current_tickets_become_tasks() {
         let t = Ticket::default();
         let flow = Board::default();
-        let sprints = Board { sprints: vec![Sprint { id: 1, name: "S".into(), start: 0, end: 9 }], ..Board::default() };
+        let sprints = Board { sprints: vec![Sprint { id: 1, board: 1, name: "S".into(), start: 0, end: 9 }], ..Board::default() };
         assert!(wanted(&t, Stage::Ready, &sprints, Some(9)));
         assert!(!wanted(&t, Stage::Ready, &sprints, None));
         assert!(wanted(&t, Stage::Ready, &flow, None));

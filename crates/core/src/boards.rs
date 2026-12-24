@@ -120,6 +120,9 @@ pub struct Workflow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sprint {
     pub id: i64,
+    /// The board it is on. 0 when read by an older version.
+    #[serde(default)]
+    pub board: i64,
     pub name: String,
     pub start: i64,
     pub end: i64,
@@ -147,6 +150,17 @@ impl Board {
 
     pub fn stage(&self, status: &str) -> Option<Stage> {
         self.meaning(status).map(|m| m.stage)
+    }
+
+    /// Statuses that say someone is working on it, and that a ticket can be moved to.
+    pub fn starts(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for m in &self.flow.moves {
+            if self.stage(&m.to) == Some(Stage::Working) && !out.contains(&m.to) {
+                out.push(m.to.clone());
+            }
+        }
+        out
     }
 
     /// Set a status by hand.

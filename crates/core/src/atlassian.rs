@@ -1,5 +1,5 @@
-//! Reads Jira and Confluence through Atlassian's command-line tool. The only thing it changes
-//! are the user's own notifications.
+//! Reads Jira and Confluence through Atlassian's command-line tool. It only changes the user's
+//! own notifications, and the status of a ticket when the user asks for that.
 
 use crate::boards::{Move, Sprint, Status, Workflow};
 use crate::derive::excerpt;
@@ -8,6 +8,7 @@ use crate::model::{Event, Kind};
 use crate::store::Store;
 use crate::{tools, web};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -28,6 +29,14 @@ pub struct Ticket {
     /// Holds other tickets, so it is not work by itself.
     pub is_epic: bool,
     pub updated: String,
+}
+
+/// What someone wrote under a ticket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Remark {
+    pub mine: bool,
+    pub at: i64,
+    pub text: String,
 }
 
 pub struct Atlassian;
@@ -82,6 +91,21 @@ impl Atlassian {
         Ok(Workflow { statuses, moves })
     }
 
+    /// Give a ticket another status. The ways out of a status differ, so they are read first.
+    pub fn move_ticket(&self, key: &str, to: &str) -> Result<()> {
+        let data = self.call(&["jira", "workitem", "transitions", "query", "--id", key])?;
+        let id = items(&data["transitions"]).find(|t| t["toName"] == to).map(|t| text(&t["id"]));
+        let id = id.with_context(|| format!("Jira does not allow moving {key} to {to} from the status it has now"))?;
+        let moved = self.call(&["jira", "workitem", "transition", "--id", key, "--transition-id", &id]);
+        // The answer can be empty, so the ticket itself has the last word.
+        let now = self.tickets(&format!("key = {key}"))?.into_iter().next().map(|t| t.status).unwrap_or_default();
+        if now != to {
+            moved?;
+            bail!("{key} is still {now} in Jira");
+        }
+        Ok(())
+    }
+
     /// Active sprints on the boards of a project. Teams have their own dates, and some have
     /// no sprints.
     pub fn sprints(&self, project: &str) -> Result<Vec<Sprint>> {
@@ -92,7 +116,7 @@ impl Atlassian {
             if b["location"]["projectKey"] != project || b["type"] == "kanban" {
                 continue;
             }
-            let id = b["id"].to_string();
+            let (id, board) = (b["id"].to_string(), b["id"].as_i64().unwrap_or_default());
             // A board without sprints answers with an error.
             let Ok(data) = self.call(&["jira", "board", "sprints", "query", "--board-id", &id, "--state", "active"]) else {
                 continue;
@@ -100,7 +124,7 @@ impl Atlassian {
             for s in items(&data["sprints"]) {
                 let id = s["id"].as_i64().unwrap_or_default();
                 if !out.iter().any(|o| o.id == id) {
-                    out.push(Sprint { id, name: text(&s["name"]), start: seconds(&s["startDate"]), end: seconds(&s["endDate"]) });
+                    out.push(Sprint { id, board, name: text(&s["name"]), start: seconds(&s["startDate"]), end: seconds(&s["endDate"]) });
                 }
             }
         }
@@ -109,10 +133,24 @@ impl Atlassian {
 
     /// Mentions of the user in the comments of a ticket.
     pub fn mentions(&self, t: &Ticket, me: &str, now: i64) -> Result<Vec<Event>> {
-        let args = ["jira", "workitem", "comment", "query", "--issue-id", &t.key, "--first", "50", "--order-by=-created"];
-        let data = self.call(&args)?;
+        Ok(mentions_in(&self.comments(&t.key, 50)?, t, me, now))
+    }
+
+    fn comments(&self, key: &str, most: usize) -> Result<Vec<Value>> {
+        let most = most.to_string();
+        let data = self.call(&["jira", "workitem", "comment", "query", "--issue-id", key, "--first", &most, "--order-by=-created"])?;
         let list = data.as_array().or_else(|| data.as_object()?.values().find_map(Value::as_array));
-        Ok(mentions_in(list.map_or(&[], Vec::as_slice), t, me, now))
+        Ok(list.cloned().unwrap_or_default())
+    }
+
+    /// The last comments on a ticket, the latest first.
+    pub fn remarks(&self, key: &str, me: &str, most: usize) -> Result<Vec<Remark>> {
+        let remark = |c: &Value| {
+            let mut said = String::new();
+            plain(&c["body"], &mut said);
+            Remark { mine: text(&c["author"]["accountId"]) == me, at: seconds(&c["created"]), text: crate::ai::clean(&said, 300) }
+        };
+        Ok(self.comments(key, most)?.iter().map(remark).filter(|r| !r.text.is_empty()).collect())
     }
 
     /// Pages and comments in Confluence that mention the user, written by others.

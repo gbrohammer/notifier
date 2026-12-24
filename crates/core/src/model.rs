@@ -19,6 +19,8 @@ pub enum Kind {
     Approved,
     Comment,
     BotComment,
+    /// A ticket whose status does not fit the work, see [`crate::check`].
+    Outdated,
     /// A ticket got another status.
     Moved,
     /// A task appeared without an event of its own. Not stored.
@@ -28,7 +30,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Question,
         Kind::Mention,
         Kind::ReviewRequested,
@@ -42,6 +44,7 @@ impl Kind {
         Kind::Approved,
         Kind::Comment,
         Kind::BotComment,
+        Kind::Outdated,
         Kind::Moved,
         Kind::Created,
         Kind::Closed,
@@ -62,6 +65,7 @@ impl Kind {
             Kind::Approved => "approved",
             Kind::Comment => "comment",
             Kind::BotComment => "bot_comment",
+            Kind::Outdated => "outdated",
             Kind::Moved => "moved",
             Kind::Created => "created",
             Kind::Closed => "closed",
@@ -87,6 +91,7 @@ impl Kind {
             Kind::Approved => "Approved",
             Kind::Comment => "Comment",
             Kind::BotComment => "Bot",
+            Kind::Outdated => "Status",
             Kind::Moved => "Ticket",
             Kind::Created => "New",
             Kind::Closed => "Done",
@@ -105,6 +110,7 @@ impl Kind {
                 | Kind::BuildFailed
                 | Kind::Blocked
                 | Kind::ChangesRequested
+                | Kind::Outdated
         )
     }
 

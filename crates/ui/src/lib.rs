@@ -11,7 +11,7 @@ use notifier_core::store::Store;
 use notifier_core::view::{self, Tone};
 use notifier_core::config::Config;
 use notifier_core::tools::{Access, Tool};
-use notifier_core::{autostart, config, done, groups, intake, notes, now, open_url, pagerduty, tools, update, when};
+use notifier_core::{autostart, check, config, done, groups, intake, notes, now, open_url, pagerduty, sync, tools, update, when};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Model as _, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
@@ -76,6 +76,15 @@ fn finish(s: &mut State, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// The same for starting a task.
+fn begin(s: &mut State, id: i64) -> Result<()> {
+    match done::start_form(done::PROVIDERS, &s.store, id)? {
+        Some(form) => s.ask = Some((id, form)),
+        None => drop(s.store.set_status(id, Status::InProgress, now())?),
+    }
+    Ok(())
+}
+
 /// All services whose name contains the text, with those that the user follows ticked.
 fn show_services(ui: &Main, store: &Store, text: &str) {
     let (mut all, followed) = (pagerduty::services(store).unwrap_or_default(), pagerduty::followed(store).unwrap_or_default());
@@ -119,7 +128,8 @@ fn show_question(ui: &Main, state: &RefCell<State>) {
         form.choices
             .iter()
             .map(|c| DoneChoice {
-                label: c.label.into(),
+                label: c.label.as_str().into(),
+                note: c.note.as_str().into(),
                 needs_comment: c.comment == done::Comment::Required,
                 takes_comment: c.comment != done::Comment::None,
                 pick: c.pick.as_ref().map(|p| p.0).unwrap_or_default().into(),
@@ -272,19 +282,20 @@ pub fn run(args: &[String]) -> Result<()> {
             if what == "skip" {
                 return s.store.skip_question(id);
             }
+            if what == "dismiss" {
+                return s.store.dismiss_flag(id);
+            }
             if what == "leave" {
                 return s.store.leave_group(id);
             }
             if what == "done" {
                 return finish(s, id);
             }
-            match what.as_str() {
-                "start" => s.store.set_status(id, Status::InProgress, now())?,
-                _ => s.store.set_status(id, Status::Todo, now())?,
-            };
-            if what != "start" {
-                s.open = None;
+            if what == "start" {
+                return begin(s, id);
             }
+            s.store.set_status(id, Status::Todo, now())?;
+            s.open = None;
             Ok(())
         })
     });
@@ -300,14 +311,17 @@ pub fn run(args: &[String]) -> Result<()> {
         let Some((id, form)) = asked.borrow().asked.clone() else { return };
         let Some(choice) = form.choices.get(choice as usize) else { return };
         let pick = choice.pick.as_ref().and_then(|p| p.1.get(pick as usize)).map(|o| o.0.clone()).unwrap_or_default();
-        let answer = done::Answer { choice: choice.id.into(), comment: comment.trim().into(), pick };
+        let answer = done::Answer { choice: choice.id.clone(), comment: comment.trim().into(), pick };
         ui.set_ask_busy(true);
         ui.set_ask_problem("".into());
         // The service can take a while to answer.
         let weak = weak.clone();
         std::thread::spawn(move || {
             let result = Store::open_default()
-                .and_then(|mut s| done::finish(done::PROVIDERS, &mut s, &Config::load()?, id, &answer, now()));
+                .and_then(|mut s| match form.step {
+                    done::Step::Start => done::start(done::PROVIDERS, &mut s, id, &answer, now()),
+                    done::Step::Done => done::finish(done::PROVIDERS, &mut s, &Config::load()?, id, &answer, now()),
+                });
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_ask_busy(false);
                 match result {
@@ -522,6 +536,8 @@ pub fn run(args: &[String]) -> Result<()> {
     });
     let r = run.clone();
     ui.on_set_ai_notes(move |on| r(&|s| s.store.set_state("ai_notes", if on { "on" } else { "off" })));
+    let r = run.clone();
+    ui.on_set_ai_check(move |on| r(&|s| check::enable(&mut s.store, on)));
     ui.set_level_choices(model(Level::ALL.iter().map(|l| l.2.into()).collect()));
     let pick = run.clone();
     ui.on_pick_level(move |long, i| {
@@ -621,6 +637,13 @@ pub fn run(args: &[String]) -> Result<()> {
             if let Some(id) = wanted {
                 let mut s = timed.borrow_mut();
                 if let Err(e) = s.store.set_state("ask_done", "").and_then(|_| finish(&mut s, id)) {
+                    ui.set_problem(format!("{e:#}").into());
+                }
+            }
+            let wanted = timed.borrow().store.state("ask_start").ok().flatten().and_then(|id| id.parse().ok());
+            if let Some(id) = wanted {
+                let mut s = timed.borrow_mut();
+                if let Err(e) = s.store.set_state("ask_start", "").and_then(|_| begin(&mut s, id)) {
                     ui.set_problem(format!("{e:#}").into());
                 }
             }
@@ -915,6 +938,7 @@ fn refresh(ui: &Main, state: &RefCell<State>) {
     }
     ui.set_activity(s.store.activity(now()).ok().flatten().unwrap_or_default().into());
     ui.set_ai_notes(notes::enabled(&s.store).unwrap_or(false));
+    ui.set_ai_check(check::enabled(&s.store).unwrap_or(false));
     ui.set_ai_groups(groups::enabled(&s.store).unwrap_or(false));
     ui.set_auto_update(s.store.state("auto_update").ok().flatten().is_none_or(|v| v != "off"));
     ui.set_update_ready(s.store.state("update_ready").ok().flatten().unwrap_or_default().into());
@@ -1002,7 +1026,9 @@ fn rows(s: &State) -> Result<List> {
     let claude_groups = groups::enabled(&s.store)?;
     let mut last = None;
     let claude = s.store.tools()?.iter().any(|t| t.tool == Tool::Claude && t.access == Access::Ok && t.enabled != Some(false));
-    let ai = claude && intake::enabled(&s.store)?;
+    let (ai, checks) = (claude && intake::enabled(&s.store)?, claude && check::enabled(&s.store)?);
+    // Not Claude's groups, so they stay when those are switched off.
+    let sprints = s.store.fixed_groups_like(sync::SPRINT)?;
     for find::Entry { task: t, events, links, section, category, .. } in shown {
         let is_done = t.status == Status::Done;
         let first_of = section.filter(|x| last.replace(*x) != Some(*x));
@@ -1018,10 +1044,11 @@ fn rows(s: &State) -> Result<List> {
         let (first, rest) = if open { view::rows(&events) } else { (vec![], vec![]) };
         let talk = if open { s.store.talk(t.id)? } else { vec![] };
         let open_question = s.store.question(t.id)?;
+        let flag = s.store.flag(t.id)?;
         // The open question has its own place.
         let end = talk.len() - usize::from(open_question.is_some() && talk.last().is_some_and(|l| l.kind == "question"));
         let talk = talk[..end].iter().map(|l| TalkRow { you: l.kind != "question", text: l.text.as_str().into() }).collect();
-        let may_group = |g: &i64| Some(*g) == team || claude_groups && groups::source(&links).is_none_or(|l| !never.contains(&l));
+        let may_group = |g: &i64| Some(*g) == team || (claude_groups || sprints.contains(g)) && groups::source(&links).is_none_or(|l| !never.contains(&l));
         // What was searched for should not hide behind a group.
         group_of.push(t.group_id.filter(|g| section.is_none() && s.find.text.trim().is_empty() && may_group(g)));
         out.push(TaskRow {
@@ -1031,7 +1058,8 @@ fn rows(s: &State) -> Result<List> {
             said: t.said.as_deref().filter(|_| open).unwrap_or_default().into(),
             talk: model(talk),
             question: open_question.unwrap_or_default().into(),
-            looking: t.looking && ai,
+            looking: t.looking && if flag.is_some() { checks } else { ai },
+            flag: flag.unwrap_or_default().into(),
             section: first_of.map(|x| x.label()).unwrap_or_default().into(),
             away: section.is_some(),
             status: format!("{}, {}", category.label(), lower(&status)).into(),

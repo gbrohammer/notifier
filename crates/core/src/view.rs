@@ -66,7 +66,7 @@ pub fn line(task: &Task, events: &[StoredEvent]) -> Option<String> {
         return Some(format!("Due {}", when::show(due)));
     }
     let open = |e: &&StoredEvent| !e.resolved;
-    [Kind::Question, Kind::Mention, Kind::Incident, Kind::BuildFailed, Kind::Blocked, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned, Kind::TeamReview]
+    [Kind::Question, Kind::Mention, Kind::Incident, Kind::BuildFailed, Kind::Blocked, Kind::ChangesRequested, Kind::ReviewRequested, Kind::Assigned, Kind::Outdated, Kind::TeamReview]
         .into_iter()
         .find_map(|k| events.iter().filter(open).find(|e| e.kind == k))
         .map(|e| e.text.clone())
@@ -154,8 +154,8 @@ pub struct Row<'a> {
 pub fn rows(events: &[StoredEvent]) -> (Vec<Row<'_>>, Vec<Row<'_>>) {
     let mut needs: Vec<Row> = vec![];
     let mut updates: Vec<Row> = vec![];
-    // Questions are shown with the conversation.
-    for e in events.iter().filter(|e| e.kind != Kind::Question) {
+    // These have a place of their own.
+    for e in events.iter().filter(|e| !matches!(e.kind, Kind::Question | Kind::Outdated)) {
         let group = if e.kind.needs_you() && !e.resolved { &mut needs } else { &mut updates };
         let same = |r: &&mut Row| r.event.kind == e.kind && r.event.text == e.text && r.event.resolved == e.resolved;
         match group.iter_mut().find(same) {
