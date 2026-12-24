@@ -5,6 +5,8 @@ Each version needs a section here. The pipeline shows it on the GitHub release, 
 ## 0.1.6
 
 - Filter tasks by status, such as in progress.
+- The settings show the last error of a tool that does not work. Before, "Not working" could stay without a reason after switching the tool off and on.
+- One lost connection no longer spoils a whole check of Jira and Confluence.
 
 ## 0.1.5
 

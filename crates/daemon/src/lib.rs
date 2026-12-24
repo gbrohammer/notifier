@@ -357,16 +357,22 @@ struct Health {
     failures: u32,
     /// Error that Claude has already been asked about.
     asked: String,
+    /// What Claude said about it, when the user has to act.
+    advice: Option<String>,
 }
 
 impl Health {
     fn new(tool: Tool) -> Health {
-        Health { tool, failures: 0, asked: String::new() }
+        Health { tool, failures: 0, asked: String::new(), advice: None }
     }
 
     /// Save the state of the tool, and tell the user about a new problem.
     fn update(&mut self, store: &mut Store, config: &Config, state: Access, error: &str) {
         self.failures = if state == Access::Unknown { self.failures + 1 } else { 0 };
+        // Without a reason, the one that is known says more.
+        if (state != Access::Unknown || !error.trim().is_empty()) && let Err(e) = store.set_tool_error(self.tool, if state == Access::Unknown { error } else { "" }) {
+            eprintln!("{}: {e:#}", self.tool.name());
+        }
         let claude_on = !store.tool_is_off(Tool::Claude).unwrap_or(false);
         let (state, problem) = match state {
             Access::Unknown => match self.advice(config, claude_on, error) {
@@ -375,6 +381,7 @@ impl Health {
             },
             _ => {
                 self.asked.clear();
+                self.advice = None;
                 (state, self.tool.problem(state))
             }
         };
@@ -400,13 +407,16 @@ impl Health {
             && claude_on
             && self.tool != Tool::Claude
             && self.failures >= ASK_AFTER
-            && !same.trim().is_empty()
-            && self.asked != same;
+            && !same.trim().is_empty();
         if !ask {
             return None;
         }
+        if self.asked == same {
+            // The card may have lost it, when the tool was switched off for a while.
+            return self.advice.clone();
+        }
         self.asked = same;
-        match ai::explain_error(config, self.tool.name(), error) {
+        self.advice = match ai::explain_error(config, self.tool.name(), error) {
             Ok(a) if a.user_must_act => Some(format!("{}. {} (suggested by Claude)", a.title.trim_end_matches('.'), a.fix)),
             Ok(a) => {
                 println!("{}: {} (should pass by itself)", self.tool.name(), a.title);
@@ -416,7 +426,8 @@ impl Health {
                 eprintln!("could not ask Claude: {e:#}");
                 None
             }
-        }
+        };
+        self.advice.clone()
     }
 }
 

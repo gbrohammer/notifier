@@ -42,7 +42,18 @@ pub struct Remark {
 pub struct Atlassian;
 
 impl Atlassian {
+    /// One check takes dozens of calls, so a single lost connection should not spoil it.
     fn call(&self, args: &[&str]) -> Result<Value> {
+        match self.call_once(args) {
+            Err(e) if lost_connection(&format!("{e:#}")) && !args.contains(&"transition") => {
+                std::thread::sleep(Duration::from_secs(2));
+                self.call_once(args)
+            }
+            other => other,
+        }
+    }
+
+    fn call_once(&self, args: &[&str]) -> Result<Value> {
         let mut cmd = tools::command(tools::Tool::Twg.name());
         cmd.args(args).args(["--output", "json"]).env("DO_NOT_TRACK", "1").env("NO_COLOR", "1");
         let out = tools::run(cmd, None, TIME_LIMIT)?;
@@ -388,6 +399,11 @@ fn mentions_in(comments: &[Value], t: &Ticket, me: &str, now: i64) -> Vec<Event>
         .collect()
 }
 
+/// Did the call never get an answer, as opposed to a refusal?
+fn lost_connection(error: &str) -> bool {
+    ["Connection failed", "ETIMEDOUT", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN"].iter().any(|s| error.contains(s))
+}
+
 /// Is this account mentioned anywhere in the document?
 fn names(doc: &Value, me: &str) -> bool {
     doc["type"] == "mention" && doc["attrs"]["id"] == me || items(&doc["content"]).any(|n| names(n, me))
@@ -450,6 +466,14 @@ mod tests {
         assert_eq!(token_in("TWG_OAUTH_ACCESS_TOKEN=abc=\r\n").as_deref(), Some("abc="));
         assert_eq!(token_in("Environment variable not defined"), None);
         assert_eq!(token_in("\n"), None);
+    }
+
+    #[test]
+    fn tries_again_only_without_an_answer() {
+        assert!(lost_connection("twg: Connection failed: ETIMEDOUT: Unable to connect."));
+        for refused in ["twg: Authentication required", "twg: HTTP 403", "twg did not answer within 60 s"] {
+            assert!(!lost_connection(refused), "{refused}");
+        }
     }
 
     #[test]

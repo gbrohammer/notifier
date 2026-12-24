@@ -489,10 +489,25 @@ impl Store {
     pub fn enable_tool(&self, tool: Tool, on: bool, now: i64) -> Result<()> {
         self.db.execute(
             "INSERT INTO tools (name, state, enabled, checked_at) VALUES (?1, 'unknown', ?2, ?3)
-             ON CONFLICT (name) DO UPDATE SET enabled = ?2, problem = CASE WHEN ?2 THEN problem END",
+             ON CONFLICT (name) DO UPDATE SET enabled = ?2, problem = CASE WHEN ?2 THEN problem END,
+                 state = CASE WHEN state = 'failing' THEN 'unknown' ELSE state END",
             params![tool.name(), on, now],
         )?;
         Ok(())
+    }
+
+    /// What went wrong at the last check of a tool. Empty when it went well.
+    pub fn set_tool_error(&self, tool: Tool, error: &str) -> Result<()> {
+        let name = format!("error:{}", tool.name());
+        let line = crate::ai::clean(error, 300);
+        if self.state(&name)?.unwrap_or_default() != line {
+            self.set_state(&name, &line)?;
+        }
+        Ok(())
+    }
+
+    pub fn tool_error(&self, tool: Tool) -> Result<Option<String>> {
+        Ok(self.state(&format!("error:{}", tool.name()))?.filter(|e| !e.is_empty()))
     }
 
     /// Save the state of a tool. Returns the problem if there was none before. A tool is
@@ -1428,6 +1443,22 @@ mod tests {
         assert_eq!(s.tools().unwrap()[0].problem, None);
         assert!(s.set_tool(Tool::Gh, Access::SignedOut, bad(), NOW).unwrap().is_some());
         assert!(s.tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn switching_a_failing_tool_on_again_gives_it_a_new_start() {
+        let mut s = Store::in_memory().unwrap();
+        s.set_tool(Tool::Twg, Access::Failing, Some("No permission".into()), NOW).unwrap();
+        s.set_tool_error(Tool::Twg, "twg: no\n permission").unwrap();
+        s.enable_tool(Tool::Twg, false, NOW).unwrap();
+        s.enable_tool(Tool::Twg, true, NOW).unwrap();
+        let t = s.tools().unwrap().remove(0);
+        // Not "failing" without a word about why.
+        assert_eq!((t.access, t.problem), (Access::Unknown, None));
+        assert_eq!(s.tool_error(Tool::Twg).unwrap().as_deref(), Some("twg: no permission"));
+        assert!(s.set_tool(Tool::Twg, Access::Failing, Some("No permission".into()), NOW).unwrap().is_some());
+        s.set_tool_error(Tool::Twg, "").unwrap();
+        assert_eq!(s.tool_error(Tool::Twg).unwrap(), None);
     }
 
     #[test]

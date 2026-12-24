@@ -774,6 +774,8 @@ fn tool_rows(store: &Store) -> Result<Vec<ToolRow>> {
             let access = state.map(|t| t.access);
             let off = state.is_some_and(|t| t.enabled == Some(false));
             let web = tool == Tool::PagerDuty;
+            let error = store.tool_error(tool).ok().flatten().filter(|_| !off && matches!(access, Some(Access::Ok | Access::Unknown | Access::Failing)));
+            let failing = access == Some(Access::Failing);
             let command = access.and_then(|a| tool.command(a)).filter(|_| !off).unwrap_or_default();
             ToolRow {
                 name: tool.name().into(),
@@ -784,13 +786,19 @@ fn tool_rows(store: &Store) -> Result<Vec<ToolRow>> {
                 purpose: tool.purpose().into(),
                 status: match access {
                     _ if off => "Off",
+                    Some(Access::Ok | Access::Unknown) if error.is_some() => "Last check failed",
                     Some(Access::Ok) if web => "Connected",
                     Some(Access::Missing) if web => "Not set up",
                     _ => access.map_or("Checking…", Access::label),
                 }
                 .into(),
                 // Signed out and missing speak for themselves.
-                problem: state.filter(|t| t.access == Access::Failing).and_then(|t| t.problem.clone()).or(lacks.clone().filter(|_| web)).unwrap_or_default().into(),
+                problem: state.filter(|t| t.access == Access::Failing).and_then(|t| t.problem.clone()).or(lacks.clone().filter(|_| web))
+                    .into_iter()
+                    .chain(error.clone().map(|e| if failing { format!("Last error: {e}") } else { format!("{}. Notifier keeps trying.", e.trim_end_matches('.')) }))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into(),
                 command: command.into(),
                 fix: match access {
                     _ if off => "",
@@ -802,6 +810,7 @@ fn tool_rows(store: &Store) -> Result<Vec<ToolRow>> {
                 .into(),
                 tone: match access {
                     _ if off => 2,
+                    Some(Access::Ok) if error.is_some() => 2,
                     Some(Access::Ok) => 0,
                     Some(Access::SignedOut | Access::Failing) => 1,
                     Some(Access::Missing) if tool.required() => 1,
